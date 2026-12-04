@@ -75,6 +75,7 @@ src/spire/
   sql/
     batching.py                     # split_go_batches(), SqlSourceFile, SqlBatch(file, start_line, text, sha)
     identifiers.py                  # canonicalize_*; 2/3/4-part names; current-database tracking (USE)
+    segments.py                     # program body start + statement segmenter (drops BEGIN/END, TRY/CATCH, IF/ELSE)
     lexer.py                        # token helpers (#/##/@ merging, multi-part names, batch header, USE) for flags + fallbacks
     catalog.py                      # pass 1: tables, columns, constraints, indexes, synonyms, object signatures
     symbols.py                      # Scoped Symbol Table: ProgramContext, QueryScope, Source kinds, resolver
@@ -450,7 +451,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [ ] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -463,6 +464,22 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-03 **M2 done.** `catalog.py`, `segments.py` (new), `symbols.py`, `rewrite.py`, `lineage.py`; golden `expected/batch1_catalog.json`. `pytest`: 260 passed. All 16 fixture programs resolve with zero warnings and zero unresolved refs.
+  - **Custom resolver, not sqlglot `qualify()`.** `lineage.py` walks the AST over `symbols.py` scopes. Synonyms, TVF calls, locals and `inserted`/`deleted` map straight to `Source`s, so `rewrite.py` holds only the pre-parse text fixes:
+    - `OUTPUT … INTO`: sqlglot drops the rest of the statement, including `WHERE`.
+    - `DELETE FROM a FROM`: the second FROM is lost.
+    - `UPDATE(col)` in trigger conditions.
+
+    Fixes blank their spans, so offsets and lines are unchanged.
+  - **Statement segmenter.** sqlglot can't parse bodies with BEGIN/END, IF or TRY/CATCH. `segments.py` splits bodies on tokens, drops control flow, emits IF/WHILE conditions as `CONDITION` segments, and marks `in_try`/`in_catch`. Each segment is parsed on its own.
+  - **sqlglot tokenizer quirk:** `END` is a "command" token that swallows text up to `;`. `lexer._SpireTokenizer` removes it from `COMMANDS`.
+  - **Constraint ids:**
+    - named constraints are schema-scoped (`constraint:dbo.pk_orders`)
+    - indexes are table-scoped (`constraint:dbo.orders.ix_…`)
+    - unnamed ones are `constraint:dbo.<table>.$auto_<pk|uq|fk|ck|df>[_cols]`
+  - **Type spelling:** types use T-SQL spelling (`int`, `decimal`). sqlglot's `integer`/`numeric` are mapped back.
+  - **Pulled forward from M3:** view, inline-TVF and multi-statement-TVF output columns (on-demand, memoized, cycle → opaque source); basic local relations (`CREATE TABLE #t`, `DECLARE @t TABLE`, `SELECT INTO #t`, INSERT/UPDATE into locals, `@Result`).
+  - **Left for M3:** EXEC call sites and `INSERT … EXEC` mapping (target recorded as a table-level `insert_exec` write); scalar variable lineage; scalar UDF call sites (`invokes`); dynamic SQL; inherited / `##global` temps; EXEC through a synonym; synonym targets in Batch 2 `ALTER TABLE` (M5).
 - 2026-12-03 **M1 done.** `batching.py`, `identifiers.py`, `flags.py`, plus `lexer.py` (not in the original layout). `pytest`: 192 passed.
   - Fixtures `tests/fixtures/batch1/01–06` and `batch2/00–06` were written verbatim from §8.1–8.2. `00_full_migration.sql` is a concatenation and must be kept in sync by hand.
   - **Flags are token-based**, not AST-based: sqlglot turns TRY/CATCH, synonym and trigger bodies into `Command`, so the AST can't be trusted for them. All 8 flag sets match §8.1. Known false positive: a bare column spelled like a synonym sets `uses_synonyms` (pinned in a test). M2's AST resolver gives the precise `via_synonym` edges.

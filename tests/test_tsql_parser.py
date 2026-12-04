@@ -525,3 +525,353 @@ class TestFlags:
     def test_tokenizer_error_is_a_warning(self):
         fl = detect_flags("SELECT 'unterminated")
         assert fl.set_flags == set() and fl.warnings
+
+
+# ============================================================================================================
+# M2: segmentation, catalog (C), scoped alias resolution (D), synonyms (E)
+# ============================================================================================================
+
+from spire.sql.catalog import build_catalog  # noqa: E402
+from spire.sql.lineage import Analyzer  # noqa: E402
+from spire.sql.rewrite import extract_output_into, extract_update_checks, fix_delete_from_from  # noqa: E402
+from spire.sql.segments import find_body_start, segment  # noqa: E402
+
+ORDERS_STATUS = "column:dbo.orders.status"
+
+
+def _kinds(sql):
+    return [(s.kind, " ".join(s.text.split())) for s in segment(sql).segments]
+
+
+class TestSegments:
+    def test_control_flow_is_dropped(self):
+        sql = """BEGIN
+            IF @x = 1
+                SELECT 1;
+            ELSE
+            BEGIN
+                UPDATE dbo.T SET a = 1
+                DELETE FROM dbo.T
+            END
+            WHILE @i < 3 SET @i += 1
+        END"""
+        assert _kinds(sql) == [("CONDITION", "@x = 1"), ("SELECT", "SELECT 1"), ("UPDATE", "UPDATE dbo.T SET a = 1"),
+                               ("DELETE", "DELETE FROM dbo.T"), ("CONDITION", "@i < 3"), ("SET", "SET @i += 1")]
+
+    def test_try_catch_markers_and_end_quirk(self):
+        segs = segment("BEGIN TRY\n EXEC dbo.p\nEND TRY\nBEGIN CATCH\n DECLARE @e INT = ERROR_NUMBER();\n"
+                       " THROW;\nEND CATCH").segments
+        assert [(s.kind, s.in_try, s.in_catch) for s in segs] == [
+            ("EXEC", True, False), ("DECLARE", False, True), ("THROW", False, True)]
+
+    @pytest.mark.parametrize("sql, kinds", [
+        ("INSERT INTO t (a) SELECT 1 UNION ALL SELECT 2 SELECT 3", ["INSERT", "SELECT"]),
+        ("INSERT INTO #t EXEC dbo.p SELECT * FROM #t", ["INSERT", "SELECT"]),
+        ("WITH c AS (SELECT 1 AS a) UPDATE t SET a = c.a FROM c SET @x = 1", ["UPDATE", "SET"]),
+        ("WITH c (a) AS (SELECT 1) INSERT INTO t SELECT a FROM c", ["INSERT"]),
+        ("MERGE t USING s ON 1=1 WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT (a) VALUES (1);"
+         " SELECT 1", ["MERGE", "SELECT"]),
+        ("SELECT CASE WHEN a = 1 THEN 'x' ELSE 'y' END FROM t SELECT 2", ["SELECT", "SELECT"]),
+        ("SELECT TOP 5 WITH TIES a FROM t WITH (NOLOCK) ORDER BY a", ["SELECT"]),
+        ("DECLARE c CURSOR FOR SELECT a FROM t OPEN c", ["DECLARE", "OPEN"]),
+        ("lbl: SELECT 1 GOTO lbl", ["SELECT"]),
+        ("IF UPDATE(Status) BEGIN SELECT 1 END", ["CONDITION", "SELECT"]),
+    ])
+    def test_statement_boundaries(self, sql, kinds):
+        assert [k for k, _ in _kinds(sql)] == kinds
+
+    @pytest.mark.parametrize("sql, kind, first", [
+        ("CREATE PROC p @a AS INT, @b INT = 1 OUTPUT WITH EXECUTE AS OWNER AS SELECT @a", "proc", "SELECT"),
+        ("CREATE FUNCTION f (@a INT) RETURNS @r TABLE (x INT) WITH SCHEMABINDING AS BEGIN RETURN END", "func", "BEGIN"),
+        ("CREATE VIEW v (a) WITH SCHEMABINDING AS SELECT 1 AS a", "view", "SELECT"),
+        ("CREATE TRIGGER tr ON dbo.T AFTER INSERT, UPDATE AS SET NOCOUNT ON", "trigger", "SET"),
+    ])
+    def test_find_body_start(self, sql, kind, first):
+        toks = lex(sql)
+        assert toks[find_body_start(toks, kind)].text.upper() == first
+
+    def test_unbalanced_warns(self):
+        assert segment("BEGIN SELECT 1").warnings
+
+
+class TestRewrite:
+    def test_output_into_is_extracted_and_where_survives(self):
+        sql = "UPDATE dbo.Orders SET Status = 'X'\nOUTPUT inserted.Status INTO dbo.AuditLog (ChangeNote)\nWHERE OrderId = 1"
+        text, into = extract_output_into(sql)
+        assert into.target == ObjectName("auditlog") and into.columns == ("changenote",) and into.line == 2
+        assert len(text) == len(sql) and text.count("\n") == 2 and "INTO" not in text
+        assert parse_one(text).args["where"] is not None
+
+    def test_output_without_into_untouched(self):
+        sql = "DELETE FROM dbo.T OUTPUT deleted.a WHERE a = 1"
+        assert extract_output_into(sql) == (sql, None)
+
+    def test_delete_from_from(self):
+        fixed = fix_delete_from_from("DELETE FROM o FROM dbo.Orders o WHERE o.Status = 'x'")
+        d = parse_one(fixed)
+        assert d.args["tables"][0].name == "o" and d.this.name == "Orders"
+        assert fix_delete_from_from("DELETE FROM dbo.T WHERE a = 1") == "DELETE FROM dbo.T WHERE a = 1"
+
+    def test_update_checks(self):
+        text, found = extract_update_checks("UPDATE(Status) OR UPDATE([OrderDate])")
+        assert found == [("status", 1), ("orderdate", 1)] and "UPDATE" not in text
+
+
+class TestCatalog:
+    def test_golden(self, batch1_catalog, fixtures_dir):
+        import json
+        expected = json.loads((fixtures_dir / "expected/batch1_catalog.json").read_text(encoding="utf-8"))
+        assert batch1_catalog.warnings == []
+        assert batch1_catalog.to_dict() == expected
+
+    def test_counts(self, batch1_catalog):
+        from collections import Counter
+        cat = batch1_catalog
+        assert cat.database == "spiresales"
+        assert len(cat.tables) == 7 and sum(len(t.columns) for t in cat.tables.values()) == 37
+        assert Counter(c.kind for c in cat.constraints.values()) == {
+            "PRIMARY_KEY": 7, "FOREIGN_KEY": 3, "DEFAULT": 7, "CHECK": 2, "INDEX": 1}
+        autos = sorted(c.id for c in cat.constraints.values() if c.auto)
+        assert autos == ["constraint:dbo.auditlog.$auto_df_loggedat", "constraint:dbo.auditlog.$auto_pk",
+                         "constraint:dbo.orderitems.$auto_fk_orderid", "constraint:dbo.orderitems.$auto_pk"]
+        kinds = Counter(p.kind for p in cat.programs.values())
+        assert kinds == {"proc": 10, "func": 3, "view": 2, "trigger": 1}
+        assert {p.name.name: p.func_type for p in cat.programs.values() if p.kind == "func"} == {
+            "fn_getcustomertierdiscount": "scalar", "fn_getactiveordersbycustomer": "inline_tvf",
+            "fn_buildordersummary": "multi_tvf"}
+        assert {p.name.name for p in cat.programs.values() if p.schemabound} == {
+            "fn_getcustomertierdiscount", "vw_orderfinancials"}
+
+    def test_effective_ddl_folds_alters_and_indexes(self, batch1_catalog):
+        ddl = batch1_catalog.effective_ddl("dbo.orders")
+        assert "NetAmount AS (SubTotal * (1 - dbo.fn_GetCustomerTierDiscount(CustomerId)))" in ddl
+        assert "CONSTRAINT CK_Orders_DiscountCap CHECK" in ddl
+        assert "INCLUDE (Status)" in ddl and "CONSTRAINT DF_Orders_Status DEFAULT ('Open') FOR Status" in ddl
+        orders = batch1_catalog.table("dbo.orders")
+        assert [c.name for c in orders.insertable_columns()] == ["customerid", "orderdate", "status", "subtotal"]
+
+    def test_shuffled_file_order_same_catalog(self, batch1_sources, batch1_catalog):
+        shuffled = build_catalog(list(reversed(batch1_sources)))
+        assert shuffled.to_dict() == batch1_catalog.to_dict() and shuffled.warnings == []
+
+    def test_proc_signature(self, batch1_catalog):
+        p = batch1_catalog.program("dbo.usp_processorderbatch")
+        assert [(x.name, x.data_type, x.direction) for x in p.params] == [
+            ("@status", "varchar(20)", "in"), ("@laststatus", "varchar(20)", "out"), ("@processedcount", "int", "out")]
+        s = batch1_catalog.program("dbo.usp_searchcustomers")
+        assert s.params[1].default == "N'FullName'"
+
+    def test_batch1_inline_variants(self):
+        cat = build_catalog([SqlSourceFile.from_text("x.sql", """CREATE TABLE dbo.T (
+    A INT NOT NULL, B INT NULL, C AS (A + B) PERSISTED,
+    CONSTRAINT PK_T PRIMARY KEY CLUSTERED (A, B), UNIQUE (B));
+GO
+ALTER TABLE dbo.T ADD CONSTRAINT DF_T_B DEFAULT (0) FOR B;
+GO
+CREATE UNIQUE INDEX UX_T ON dbo.T (C) WHERE B > 0;
+GO
+CREATE PROCEDURE dbo.p (@tvp dbo.IdList READONLY, @x INT = NULL OUT) AS SELECT 1;
+""")])
+        t = cat.table("dbo.t")
+        assert t.columns["c"].persisted and t.columns["a"].is_pk and not t.columns["b"].nullable
+        kinds = {c.kind: c for c in cat.constraints.values()}
+        assert kinds["PRIMARY_KEY"].columns == ["a", "b"] and kinds["UNIQUE"].id == "constraint:dbo.t.$auto_uq_b"
+        assert kinds["DEFAULT"].expression == "(0)" and kinds["INDEX"].filter == "B > 0"
+        assert kinds["INDEX"].index_type.startswith("UNIQUE")
+        p = cat.program("dbo.p")
+        assert [(x.name, x.readonly, x.direction, x.default) for x in p.params] == [
+            ("@tvp", True, "in", None), ("@x", False, "out", "NULL")]
+
+
+def _refs(an, program, text=None, clause=None):
+    pl = an.program(program)
+    return [r for r in pl.refs if (text is None or r.text == text) and (clause is None or r.clause == clause)]
+
+
+def _reads(an, program, ref):
+    return an.program(program).reads().get(ref)
+
+
+class TestScopedAliasResolution:
+    @pytest.mark.parametrize("program, text, expected", [
+        ("dbo.usp_processorderbatch", "o.Status", ORDERS_STATUS),
+        ("dbo.usp_processorderbatch", "s.ShippedAt", "column:dbo.shipments.shippedat"),     # alias without AS
+        ("dbo.usp_refreshstatusranking", "ls.CurrentStatus", ORDERS_STATUS),                 # 2 CTE levels + synonym
+        ("dbo.usp_refreshstatusranking", "r.CurrentStatus", ORDERS_STATUS),
+        ("dbo.usp_getcustomerstatusreport", "sub.CurrentStatus", "column:dbo.ordersummary.currentstatus"),
+        ("dbo.usp_getcustomerstatusreport", "ship.LastShippedAt", "column:dbo.shipments.shippedat"),
+        ("dbo.usp_getcustomerstatusreport", "c.CustomerId", "column:dbo.customers.customerid"),  # correlated in APPLY
+        ("dbo.usp_runnightlyorderetl", "f.OrderTotal", "ocol:dbo.fn_getactiveordersbycustomer.ordertotal"),
+        ("dbo.usp_runnightlyorderetl", "v.DiscountRate", "ocol:dbo.vw_orderfinancials.discountrate"),
+        ("dbo.usp_runnightlyorderetl", "sm.LastStatus", "ocol:dbo.fn_buildordersummary.laststatus"),
+        ("dbo.fn_buildordersummary", "x.Status", ORDERS_STATUS),
+        ("dbo.trg_orders_statusaudit", "i.Status", ORDERS_STATUS),                           # inserted
+        ("dbo.trg_orders_statusaudit", "d.Status", ORDERS_STATUS),                           # deleted
+        ("dbo.usp_archiveclosedorders", "Status", ORDERS_STATUS),                            # unqualified
+    ])
+    def test_binding(self, batch1_analyzer, program, text, expected):
+        refs = _refs(batch1_analyzer, program, text)
+        assert refs, f"{text} not found in {program}"
+        assert all(r.binds_to == frozenset({expected}) for r in refs if r.clause != "set_target")
+
+    def test_correlated_apply_binds_outer_customer(self, batch1_analyzer):
+        r = [x for x in _refs(batch1_analyzer, "dbo.usp_getcustomerstatusreport", "c.CustomerId") if x.line == 90]
+        assert r and r[0].binds_to == {"column:dbo.customers.customerid"}
+
+    def test_update_alias_writes_base_column(self, batch1_analyzer):
+        w = batch1_analyzer.program("dbo.usp_processorderbatch").writes()[ORDERS_STATUS]
+        assert w.ops == {"update"} and w.lines == {41} and w.derives == set()   # literal 'Shipped'
+        tgt = _refs(batch1_analyzer, "dbo.usp_processorderbatch", "o.Status", "set_target")
+        assert tgt[0].binds_to == {ORDERS_STATUS} and tgt[0].alias == "o"
+
+    def test_cte_chain_reaches_where_line(self, batch1_analyzer):
+        u = _reads(batch1_analyzer, "dbo.usp_refreshstatusranking", ORDERS_STATUS)
+        assert {58, 68, 72} <= u.lines and "where" in u.clauses and "cte" in u.via
+        w = batch1_analyzer.program("dbo.usp_refreshstatusranking").writes()["column:dbo.ordersummary.currentstatus"]
+        assert w.derives == {ORDERS_STATUS} and w.ops == {"update"}
+
+    def test_temp_table_data_flow(self, batch1_analyzer):
+        pl = batch1_analyzer.program("dbo.usp_processorderbatch")
+        assert pl.locals["#temporders"].columns["status"].derives == {ORDERS_STATUS}
+        assert pl.writes()["column:dbo.ordersummary.currentstatus"].derives == {ORDERS_STATUS}
+        assert "local" in _reads(batch1_analyzer, "dbo.usp_processorderbatch", ORDERS_STATUS).via
+
+    def test_derived_table_aggregate(self, batch1_analyzer):
+        rs = batch1_analyzer.program("dbo.usp_getcustomerstatusreport").result_sets()[0]
+        last = next(c for c in rs if c.name == "lastshippedat")
+        assert last.refs == {"column:dbo.shipments.shippedat"} and last.transform == "aggregate"
+
+    def test_tvf_output_columns(self, batch1_analyzer):
+        itvf = {c.name: c for c in batch1_analyzer.program("dbo.fn_getactiveordersbycustomer").output_columns}
+        assert itvf["ordertotal"].refs == {"column:dbo.orders.subtotal"}
+        mtvf = {c.name: c for c in batch1_analyzer.program("dbo.fn_buildordersummary").output_columns}
+        assert mtvf["laststatus"].refs == {ORDERS_STATUS}          # via UPDATE r SET r.LastStatus = x.Status
+        assert mtvf["grosstotal"].transform == "expression"
+
+    def test_view_output_columns(self, batch1_analyzer):
+        cols = batch1_analyzer.program("dbo.vw_customerdirectory").output_columns
+        assert [c.name for c in cols] == ["customerid", "customercode", "fullname", "email", "loyaltytier", "createdat"]
+        assert all(c.wildcard for c in cols)
+
+    def test_positional_insert_maps_ordinals(self, batch1_analyzer):
+        w = batch1_analyzer.program("dbo.usp_archiveclosedorders").writes()
+        archive = {k: v for k, v in w.items() if k.startswith("column:dbo.orderarchive.")}
+        assert len(archive) == 6 and all(v.positional for v in archive.values())
+        assert archive["column:dbo.orderarchive.netamount"].derives == {"column:dbo.orders.netamount"}
+
+    def test_trigger_update_check(self, batch1_analyzer):
+        r = _refs(batch1_analyzer, "dbo.trg_orders_statusaudit", clause="update_check")
+        assert [(x.column, x.line, x.binds_to) for x in r] == [("status", 7, frozenset({ORDERS_STATUS}))]
+
+    def test_all_fixture_programs_resolve_cleanly(self, batch1_analyzer, batch1_catalog):
+        for p in batch1_catalog.programs.values():
+            pl = batch1_analyzer.program(p)
+            assert pl.unresolved == [] and pl.warnings == [], p.id
+            assert all(not s.warnings for s in pl.statements), (p.id, [s.warnings for s in pl.statements])
+
+    def test_no_phantom_nodes(self, batch1_analyzer, batch1_catalog):
+        known = set(batch1_catalog.node_ids())
+        for p in batch1_catalog.programs.values():
+            pl = batch1_analyzer.program(p)
+            known |= {f"ocol:{p.name.canonical}.{c.name}" for c in pl.output_columns or []}
+        phantoms = {"o", "o2", "s", "b", "t", "os", "ls", "r", "sub", "ship", "rankedorders", "lateststatus",
+                    "#temporders", "#batch", "#dir", "#staging", "@processed", "@result"}
+        for p in batch1_catalog.programs.values():
+            pl = batch1_analyzer.program(p)
+            used = set(pl.reads()) | set(pl.object_reads()) | set(pl.writes())
+            used |= {d for w in pl.writes().values() for d in w.derives}
+            used |= {b for r in pl.refs for b in r.binds_to}
+            assert used <= known, (p.id, used - known)
+            for ref in used:
+                parts = ref.split(":", 1)[1].split(".")
+                assert not (set(parts) & phantoms), (p.id, ref)
+
+    # --- inline cases -------------------------------------------------------------------------------------
+    def _one(self, an, sql, **kw):
+        stmts = an.analyze_sql(sql, **kw)
+        return stmts[-1]
+
+    def test_ambiguous_unqualified(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "SELECT CustomerId FROM dbo.Orders o JOIN dbo.Customers c ON c.CustomerId = o.CustomerId")
+        r = next(x for x in st.refs if x.text == "CustomerId")
+        assert r.binds_to == {"column:dbo.orders.customerid", "column:dbo.customers.customerid"}
+        assert "ambiguous" in r.via and any("ambiguous" in w for w in st.warnings)
+
+    def test_order_by_select_alias(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "SELECT o.Status AS S FROM dbo.Orders o ORDER BY S")
+        r = next(x for x in st.refs if x.clause == "order_by")
+        assert r.binds_to == {ORDERS_STATUS} and "select_alias" in r.via
+
+    def test_cte_column_list(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "WITH X (a, b) AS (SELECT o.Status, o.OrderId FROM dbo.Orders o) SELECT a, b FROM X")
+        assert [c.refs for c in st.result_set] == [{ORDERS_STATUS}, {"column:dbo.orders.orderid"}]
+
+    def test_recursive_cte(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "WITH r (id, lvl) AS (SELECT o.OrderId, 0 FROM dbo.Orders o UNION ALL "
+                                        "SELECT r.id, r.lvl + 1 FROM r WHERE r.lvl < 3) SELECT id FROM r")
+        assert st.result_set[0].refs == {"column:dbo.orders.orderid"} and not st.unresolved
+
+    def test_updatable_cte_writes_through(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "WITH x AS (SELECT o.Status FROM dbo.Orders o) UPDATE x SET Status = 'X'")
+        assert set(st.writes) == {ORDERS_STATUS}
+
+    def test_merge(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, """MERGE dbo.OrderSummary AS tgt USING dbo.Orders AS src ON tgt.OrderId = src.OrderId
+WHEN MATCHED AND src.Status <> tgt.CurrentStatus THEN UPDATE SET tgt.CurrentStatus = src.Status
+WHEN NOT MATCHED THEN INSERT (OrderId, CustomerId, CurrentStatus, StatusRank) VALUES (src.OrderId, src.CustomerId, src.Status, 1)
+WHEN NOT MATCHED BY SOURCE THEN DELETE;""")
+        w = st.writes["column:dbo.ordersummary.currentstatus"]
+        assert w.ops == {"merge_update", "merge_insert"} and w.derives == {ORDERS_STATUS}
+        assert "merge_delete" in st.writes["table:dbo.ordersummary"].ops
+        assert "merge_on" in st.reads[ORDERS_STATUS].clauses
+
+    def test_output_into(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "UPDATE dbo.Orders SET Status = 'X'\n"
+                                        "OUTPUT inserted.Status INTO dbo.AuditLog (ChangeNote)\nWHERE OrderId = 1")
+        assert st.writes["column:dbo.auditlog.changenote"].derives == {ORDERS_STATUS}
+        assert st.writes["column:dbo.auditlog.changenote"].lines == {2}
+        assert "where" in st.reads["column:dbo.orders.orderid"].clauses     # WHERE survived the OUTPUT fix
+
+    @pytest.mark.parametrize("sql", ["DELETE o FROM dbo.Orders o WHERE o.Status = 'x'",
+                                     "DELETE FROM o FROM dbo.Orders o WHERE o.Status = 'x'"])
+    def test_delete_alias(self, batch1_analyzer, sql):
+        st = self._one(batch1_analyzer, sql)
+        assert st.writes["table:dbo.orders"].ops == {"delete"} and ORDERS_STATUS in st.reads
+
+    def test_shadowing(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "SELECT o.OrderId FROM dbo.Orders o WHERE EXISTS "
+                                        "(SELECT 1 FROM dbo.Customers o WHERE o.CustomerId = 1)")
+        inner = next(r for r in st.refs if r.text == "o.CustomerId")
+        assert inner.binds_to == {"column:dbo.customers.customerid"}
+
+    def test_bare_and_schema_qualified_table_qualifier(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "SELECT Orders.Status, dbo.Orders.OrderId FROM dbo.Orders")
+        assert [c.refs for c in st.result_set] == [{ORDERS_STATUS}, {"column:dbo.orders.orderid"}]
+
+    def test_locals_persist_across_statements(self, batch1_analyzer):
+        stmts = batch1_analyzer.analyze_sql("SELECT o.Status INTO #t FROM dbo.Orders o;\n"
+                                            "INSERT INTO dbo.OrderSummary (CurrentStatus) SELECT t.Status FROM #t t")
+        assert stmts[1].writes["column:dbo.ordersummary.currentstatus"].derives == {ORDERS_STATUS}
+
+    def test_unknown_column_and_table_are_unresolved(self, batch1_analyzer):
+        st = self._one(batch1_analyzer, "SELECT o.Nope, x.y FROM dbo.Orders o JOIN dbo.Missing x ON 1 = 1")
+        assert st.unresolved == ["dbo.missing", "dbo.orders.nope", "dbo.missing.y"]
+        assert st.reads == {} and "unknown object dbo.missing" in st.warnings
+
+
+class TestSynonyms:
+    def test_local_synonym_binds_with_via(self, batch1_analyzer):
+        u = _reads(batch1_analyzer, "dbo.usp_refreshstatusranking", ORDERS_STATUS)
+        assert "synonym" in u.via
+        obj = batch1_analyzer.program("dbo.usp_refreshstatusranking").object_reads()["table:dbo.orders"]
+        assert "synonym" in obj.via
+
+    def test_remote_synonym_is_unresolved(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql("SELECT r.Status FROM dbo.syn_RemoteOrders AS r")[0]
+        assert "remotedb.dbo.orders" in st.unresolved and st.reads == {}
+
+    def test_catalog_resolve(self, batch1_catalog):
+        r = batch1_catalog.resolve(ObjectName("syn_orders"))
+        assert (r.kind, r.id, r.via_synonym) == ("table", "table:dbo.orders", "synonym:dbo.syn_orders")
+        r = batch1_catalog.resolve(parse_object_name("dbo.syn_RemoteOrders"))
+        assert r.kind == "external" and r.name.full == "remotedb.dbo.orders"

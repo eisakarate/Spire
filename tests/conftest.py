@@ -24,3 +24,26 @@ def update_golden(request: pytest.FixtureRequest) -> bool:
 @pytest.fixture
 def fixtures_dir() -> Path:
     return FIXTURES
+
+
+@pytest.fixture(scope="session")
+def batch1_sources():
+    from spire.sql.batching import SqlSourceFile
+
+    return [SqlSourceFile.read(f) for f in sorted((FIXTURES / "batch1").glob("*.sql"))]
+
+
+@pytest.fixture(scope="session")
+def batch1_catalog(batch1_sources):
+    from spire.sql.catalog import build_catalog
+
+    return build_catalog(batch1_sources)
+
+
+@pytest.fixture(scope="session")
+def batch1_analyzer(batch1_catalog):
+    from spire.sql.lineage import Analyzer
+
+    an = Analyzer(batch1_catalog)
+    an.analyze_all()
+    return an

@@ -1,0 +1,592 @@
+{
+  "database": "spiresales",
+  "tables": {
+    "dbo.auditlog": [
+      {
+        "name": "auditid",
+        "type": "bigint",
+        "nullable": false,
+        "identity": true
+      },
+      {
+        "name": "entityname",
+        "type": "sysname",
+        "nullable": false
+      },
+      {
+        "name": "entityid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "changenote",
+        "type": "nvarchar(400)",
+        "nullable": true
+      },
+      {
+        "name": "loggedat",
+        "type": "datetime2(0)",
+        "nullable": false
+      }
+    ],
+    "dbo.customers": [
+      {
+        "name": "customerid",
+        "type": "int",
+        "nullable": false,
+        "identity": true
+      },
+      {
+        "name": "customercode",
+        "type": "varchar(20)",
+        "nullable": false
+      },
+      {
+        "name": "fullname",
+        "type": "nvarchar(100)",
+        "nullable": false
+      },
+      {
+        "name": "email",
+        "type": "varchar(200)",
+        "nullable": true
+      },
+      {
+        "name": "loyaltytier",
+        "type": "tinyint",
+        "nullable": false
+      },
+      {
+        "name": "createdat",
+        "type": "datetime2(0)",
+        "nullable": false
+      }
+    ],
+    "dbo.orderarchive": [
+      {
+        "name": "orderid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "customerid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "orderdate",
+        "type": "datetime2(0)",
+        "nullable": false
+      },
+      {
+        "name": "status",
+        "type": "varchar(20)",
+        "nullable": false
+      },
+      {
+        "name": "subtotal",
+        "type": "decimal(12,2)",
+        "nullable": false
+      },
+      {
+        "name": "netamount",
+        "type": "decimal(18,6)",
+        "nullable": true
+      }
+    ],
+    "dbo.orderitems": [
+      {
+        "name": "orderitemid",
+        "type": "int",
+        "nullable": false,
+        "identity": true
+      },
+      {
+        "name": "orderid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "sku",
+        "type": "varchar(40)",
+        "nullable": false
+      },
+      {
+        "name": "quantity",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "unitprice",
+        "type": "decimal(12,2)",
+        "nullable": false
+      }
+    ],
+    "dbo.orders": [
+      {
+        "name": "orderid",
+        "type": "int",
+        "nullable": false,
+        "identity": true
+      },
+      {
+        "name": "customerid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "orderdate",
+        "type": "datetime2(0)",
+        "nullable": false
+      },
+      {
+        "name": "status",
+        "type": "varchar(20)",
+        "nullable": false
+      },
+      {
+        "name": "subtotal",
+        "type": "decimal(12,2)",
+        "nullable": false
+      },
+      {
+        "name": "netamount",
+        "type": null,
+        "nullable": true,
+        "computed": true,
+        "persisted": false
+      }
+    ],
+    "dbo.ordersummary": [
+      {
+        "name": "orderid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "customerid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "currentstatus",
+        "type": "varchar(20)",
+        "nullable": false
+      },
+      {
+        "name": "statusrank",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "summarizedat",
+        "type": "datetime2(0)",
+        "nullable": false
+      }
+    ],
+    "dbo.shipments": [
+      {
+        "name": "shipmentid",
+        "type": "int",
+        "nullable": false,
+        "identity": true
+      },
+      {
+        "name": "orderid",
+        "type": "int",
+        "nullable": false
+      },
+      {
+        "name": "carrier",
+        "type": "varchar(40)",
+        "nullable": false
+      },
+      {
+        "name": "shippedat",
+        "type": "datetime2(0)",
+        "nullable": true
+      }
+    ]
+  },
+  "constraints": {
+    "constraint:dbo.auditlog.$auto_df_loggedat": {
+      "kind": "DEFAULT",
+      "table": "dbo.auditlog",
+      "columns": [
+        "loggedat"
+      ],
+      "expression": "(SYSUTCDATETIME())"
+    },
+    "constraint:dbo.auditlog.$auto_pk": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.auditlog",
+      "columns": [
+        "auditid"
+      ]
+    },
+    "constraint:dbo.ck_orderitems_qty": {
+      "kind": "CHECK",
+      "table": "dbo.orderitems",
+      "columns": [
+        "quantity"
+      ],
+      "expression": "Quantity > 0"
+    },
+    "constraint:dbo.ck_orders_discountcap": {
+      "kind": "CHECK",
+      "table": "dbo.orders",
+      "columns": [
+        "customerid"
+      ],
+      "expression": "dbo.fn_GetCustomerTierDiscount(CustomerId) <= 0.25"
+    },
+    "constraint:dbo.df_customers_createdat": {
+      "kind": "DEFAULT",
+      "table": "dbo.customers",
+      "columns": [
+        "createdat"
+      ],
+      "expression": "(SYSUTCDATETIME())"
+    },
+    "constraint:dbo.df_customers_loyaltytier": {
+      "kind": "DEFAULT",
+      "table": "dbo.customers",
+      "columns": [
+        "loyaltytier"
+      ],
+      "expression": "(0)"
+    },
+    "constraint:dbo.df_orders_orderdate": {
+      "kind": "DEFAULT",
+      "table": "dbo.orders",
+      "columns": [
+        "orderdate"
+      ],
+      "expression": "(SYSUTCDATETIME())"
+    },
+    "constraint:dbo.df_orders_status": {
+      "kind": "DEFAULT",
+      "table": "dbo.orders",
+      "columns": [
+        "status"
+      ],
+      "expression": "('Open')"
+    },
+    "constraint:dbo.df_orders_subtotal": {
+      "kind": "DEFAULT",
+      "table": "dbo.orders",
+      "columns": [
+        "subtotal"
+      ],
+      "expression": "(0)"
+    },
+    "constraint:dbo.df_ordersummary_summarizedat": {
+      "kind": "DEFAULT",
+      "table": "dbo.ordersummary",
+      "columns": [
+        "summarizedat"
+      ],
+      "expression": "(SYSUTCDATETIME())"
+    },
+    "constraint:dbo.fk_orders_customers": {
+      "kind": "FOREIGN_KEY",
+      "table": "dbo.orders",
+      "columns": [
+        "customerid"
+      ],
+      "ref_table": "dbo.customers",
+      "ref_columns": [
+        "customerid"
+      ]
+    },
+    "constraint:dbo.fk_shipments_orders": {
+      "kind": "FOREIGN_KEY",
+      "table": "dbo.shipments",
+      "columns": [
+        "orderid"
+      ],
+      "ref_table": "dbo.orders",
+      "ref_columns": [
+        "orderid"
+      ]
+    },
+    "constraint:dbo.orderitems.$auto_fk_orderid": {
+      "kind": "FOREIGN_KEY",
+      "table": "dbo.orderitems",
+      "columns": [
+        "orderid"
+      ],
+      "ref_table": "dbo.orders",
+      "ref_columns": [
+        "orderid"
+      ]
+    },
+    "constraint:dbo.orderitems.$auto_pk": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.orderitems",
+      "columns": [
+        "orderitemid"
+      ]
+    },
+    "constraint:dbo.orders.ix_orders_customerid_orderdate": {
+      "kind": "INDEX",
+      "table": "dbo.orders",
+      "columns": [
+        "customerid",
+        "orderdate"
+      ],
+      "include": [
+        "status"
+      ]
+    },
+    "constraint:dbo.pk_customers": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.customers",
+      "columns": [
+        "customerid"
+      ]
+    },
+    "constraint:dbo.pk_orderarchive": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.orderarchive",
+      "columns": [
+        "orderid"
+      ]
+    },
+    "constraint:dbo.pk_orders": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.orders",
+      "columns": [
+        "orderid"
+      ]
+    },
+    "constraint:dbo.pk_ordersummary": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.ordersummary",
+      "columns": [
+        "orderid"
+      ]
+    },
+    "constraint:dbo.pk_shipments": {
+      "kind": "PRIMARY_KEY",
+      "table": "dbo.shipments",
+      "columns": [
+        "shipmentid"
+      ]
+    }
+  },
+  "synonyms": {
+    "dbo.syn_orders": {
+      "target": "spiresales.dbo.orders",
+      "external": false,
+      "resolved_id": "table:dbo.orders"
+    },
+    "dbo.syn_remoteorders": {
+      "target": "remotedb.dbo.orders",
+      "external": true,
+      "resolved_id": null
+    }
+  },
+  "programs": {
+    "func:dbo.fn_buildordersummary": {
+      "kind": "func",
+      "params": [
+        {
+          "name": "@fromdate",
+          "data_type": "date",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ],
+      "func_type": "multi_tvf",
+      "return_var": "@result",
+      "return_columns": [
+        [
+          "customerid",
+          "int"
+        ],
+        [
+          "ordercount",
+          "int"
+        ],
+        [
+          "grosstotal",
+          "decimal(18,2)"
+        ],
+        [
+          "laststatus",
+          "varchar(20)"
+        ]
+      ]
+    },
+    "func:dbo.fn_getactiveordersbycustomer": {
+      "kind": "func",
+      "params": [
+        {
+          "name": "@customercode",
+          "data_type": "varchar(20)",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ],
+      "func_type": "inline_tvf"
+    },
+    "func:dbo.fn_getcustomertierdiscount": {
+      "kind": "func",
+      "params": [
+        {
+          "name": "@customerid",
+          "data_type": "int",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ],
+      "func_type": "scalar",
+      "return_type": "decimal(5,4)",
+      "schemabound": true
+    },
+    "trigger:dbo.trg_orders_statusaudit": {
+      "kind": "trigger",
+      "params": [],
+      "trigger_events": [
+        "UPDATE"
+      ],
+      "parent_table": "dbo.orders"
+    },
+    "proc:dbo.usp_archiveclosedorders": {
+      "kind": "proc",
+      "params": []
+    },
+    "proc:dbo.usp_getcustomerstatusreport": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@customerid",
+          "data_type": "int",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ]
+    },
+    "proc:dbo.usp_getordersbystatus": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@status",
+          "data_type": "varchar(20)",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ]
+    },
+    "proc:dbo.usp_listcustomerdirectory": {
+      "kind": "proc",
+      "params": []
+    },
+    "proc:dbo.usp_processorderbatch": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@status",
+          "data_type": "varchar(20)",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        },
+        {
+          "name": "@laststatus",
+          "data_type": "varchar(20)",
+          "direction": "out",
+          "default": null,
+          "readonly": false
+        },
+        {
+          "name": "@processedcount",
+          "data_type": "int",
+          "direction": "out",
+          "default": null,
+          "readonly": false
+        }
+      ]
+    },
+    "proc:dbo.usp_refreshstatusranking": {
+      "kind": "proc",
+      "params": []
+    },
+    "proc:dbo.usp_runnightlybatch": {
+      "kind": "proc",
+      "params": []
+    },
+    "proc:dbo.usp_runnightlyorderetl": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@since",
+          "data_type": "date",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ]
+    },
+    "proc:dbo.usp_searchcustomers": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@namepattern",
+          "data_type": "nvarchar(100)",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        },
+        {
+          "name": "@sortcolumn",
+          "data_type": "sysname",
+          "direction": "in",
+          "default": "N'FullName'",
+          "readonly": false
+        }
+      ]
+    },
+    "proc:dbo.usp_writeauditentry": {
+      "kind": "proc",
+      "params": [
+        {
+          "name": "@entityname",
+          "data_type": "sysname",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        },
+        {
+          "name": "@entityid",
+          "data_type": "int",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        },
+        {
+          "name": "@note",
+          "data_type": "nvarchar(400)",
+          "direction": "in",
+          "default": null,
+          "readonly": false
+        }
+      ]
+    },
+    "view:dbo.vw_customerdirectory": {
+      "kind": "view",
+      "params": []
+    },
+    "view:dbo.vw_orderfinancials": {
+      "kind": "view",
+      "params": [],
+      "schemabound": true
+    }
+  }
+}

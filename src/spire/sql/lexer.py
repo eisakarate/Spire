@@ -12,12 +12,21 @@ from dataclasses import dataclass
 
 from sqlglot.dialects.tsql import TSQL
 from sqlglot.errors import TokenError
+from sqlglot.tokens import TokenType
 
 from spire.sql.identifiers import ObjectName, from_parts
 
 NAME_TYPES = frozenset({"VAR", "IDENTIFIER"})
 LITERAL_TYPES = frozenset({"IDENTIFIER", "STRING", "NATIONAL_STRING", "NUMBER", "VARIABLE", "TEMP", "GLOBAL_TEMP"})
-_TOKENIZER = TSQL().tokenizer_class()
+
+
+class _SpireTokenizer(TSQL.Tokenizer):
+    # sqlglot treats END as a "command" and swallows the rest up to `;` into one STRING token, which turns
+    # `END TRY BEGIN CATCH …` and `END END` into strings. Spire's segmenter needs them as tokens.
+    COMMANDS = TSQL.Tokenizer.COMMANDS - {TokenType.END}
+
+
+_TOKENIZER = _SpireTokenizer()
 
 
 @dataclass(frozen=True)
@@ -25,6 +34,8 @@ class Tok:
     type: str     # sqlglot TokenType name, or TEMP / GLOBAL_TEMP / VARIABLE
     text: str     # for IDENTIFIER: unquoted; for TEMP/GLOBAL_TEMP/VARIABLE: with its #/##/@ prefix
     line: int     # 1-based, relative to the tokenized text
+    start: int = 0  # char offset of the first char (incl. a #/##/@ prefix)
+    end: int = 0    # char offset of the last char (inclusive; a closing ] / quote included)
 
     def kw(self, *words: str) -> bool:
         """True when this is an unquoted keyword-ish token spelled as one of ``words``."""
@@ -51,10 +62,10 @@ def lex(sql: str) -> list[Tok]:
                 "L_PAREN", "R_PAREN", "COMMA", "SEMICOLON", "DOT", "EQ"
             ):
                 kind = "GLOBAL_TEMP" if prefix == "##" else "TEMP" if prefix == "#" else "VARIABLE"
-                out.append(Tok(kind, prefix + raw[j].text, t.line))
+                out.append(Tok(kind, prefix + raw[j].text, t.line, t.start, raw[j].end))
                 i = j + 1
                 continue
-        out.append(Tok(name, t.text, t.line))
+        out.append(Tok(name, t.text, t.line, t.start, t.end))
         i += 1
     return out
 
