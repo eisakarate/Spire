@@ -1,0 +1,52 @@
+# Spire — Ollama runtime configuration (non-secret defaults; committed).
+# Precedence (highest first): constructor overrides > process env > .env > this file > code defaults.
+# Every key can be overridden with OLLAMA__<SECTION>__<FIELD> (e.g. OLLAMA__QUEUE__CONCURRENCY=2);
+# common ones also have flat aliases (OLLAMA_NUM_CTX, OLLAMA_AUDIT_MODEL, ...) — see .env.example.
+# Spec: PLAN.md §9.
+
+ollama:
+  base_url: http://localhost:11434
+  timeouts:
+    connect_s: 5
+    embed_read_s: 30
+    generate_read_s: 180        # max silence between stream chunks, incl. time-to-first-token
+    generate_total_s: 900       # hard cap per audit
+  models:
+    embed: nomic-embed-text
+    embed_dim: 768              # must equal the model's embedding_length and the Qdrant vector size
+    audit: qwen3:8b
+    audit_fallbacks: []         # e.g. [qwen3:14b] or [qwen3:30b-a3b]; used if the primary is not pulled
+    allowed_audit_models: [qwen3:8b, qwen3:14b, qwen3:30b-a3b]
+  chat:
+    think: false                # Qwen 3 reasoning chains off: fast, deterministic triage
+    keep_alive: 10m             # keep weights warm across a multi-object audit run
+    num_ctx: 8192
+    num_predict: 1024
+    num_thread: null            # auto. Baseline 2026-12-03: full GPU offload (RX 5500 XT).
+                                # For CPU-only runs on this Ryzen 7 5700X use 8 (physical cores).
+    temperature: 0.1
+    top_p: 0.9
+    seed: 42
+  embed:
+    num_ctx: 2048               # nomic-embed-text context_length
+    chunk_tokens: 1500
+    keep_alive: 10m
+  budget:
+    candidate_tokens: 4500      # slicer target for the candidate object's SQL
+    context_lines: 15
+    chars_per_token: 3.0        # measured 3.06 on T-SQL (baseline 2026-12-03); calibrated at runtime
+  queue:
+    concurrency: 1
+    max_retries: 3
+    backoff_s: [1, 2, 4]
+    auto_resume: true
+    health_poll_s: 15
+  governance:
+    allow_any_model: false
+    allow_thinking: false
+    pin_digest: null            # e.g. "500a1f067a9f..." to refuse audits with any other qwen3:8b build
+  auto_pull: false              # multi-GB downloads: opt in explicitly
+
+qdrant:
+  url: http://localhost:6333
+  collection: spire_objects

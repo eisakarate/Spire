@@ -14,3 +14,20 @@ $RECYCLE.BIN/
 # test data
 *.json
 *.png
+# ...but keep the golden test fixtures (expected outputs, audit cases)
+!tests/fixtures/**/*.json
+
+### Python / project
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# local runtime state (workspace snapshots, perf ledger, qdrant volume if using compose)
+data/
+
+# local secrets / overrides (see .env.example)
+.env

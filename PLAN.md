@@ -50,8 +50,8 @@ Everything LLM-related goes through one typed configuration layer and one harden
 | networkx 3.6.1, numpy 2.4.3, httpx 0.28.1 | installed | reuse |
 | sqlglot (pinned), scipy, fastapi, uvicorn, python-multipart, qdrant-client, **pydantic-settings[yaml]**; dev: pytest, pytest-asyncio, respx, playwright | **missing** | `pyproject.toml` |
 | Qdrant | **running** as container `qdrant-local` (`setup.notes.md`: `docker run … -p 6333:6333 -p 6334:6334 -v qdrant_data:/qdrant/storage qdrant/qdrant`), 0 collections | reuse; `docker-compose.yml` is only an optional equivalent |
-| Ollama | **not installed** (nothing on :11434) | native install per `setup.notes.md` (`irm https://ollama.com/install.ps1 \| iex`), then `python -m scripts.setup_env --pull-models` (§9.6) |
-| Hardware | Ryzen 7 5700X (8C/16T, **non-hybrid**), 32 GB RAM, Radeon RX 5500 XT | Expect **CPU inference**: the RX 5500 XT is not on Ollama's ROCm list, and preflight checks `size_vram` to confirm. Tuning is in §9.3 |
+| Ollama | **v0.40.20, native**, running on :11434. `qwen3:8b` (Q4_K_M, 5.23 GB, digest `500a1f067a9f`) and `nomic-embed-text:latest` (F16, 0.27 GB, digest `0a109f422b47`) are pulled. Baseline metrics are in the notes log (§7) | re-check with `python -m scripts.setup_env --warmup` once M0 lands |
+| Hardware | Ryzen 7 5700X (8C/16T, **non-hybrid**), 32 GB RAM, Radeon RX 5500 XT | **GPU inference confirmed**: `/api/ps` shows `size_vram` = full model size for both models (6.19 GB + 0.34 GB at `num_ctx` 8192). The earlier CPU assumption was wrong. Tuning is in §9.3 |
 
 The app **degrades gracefully** (details in §9.7):
 - With Ollama down, ingestion, HITS and the deterministic blast radius still run.
@@ -449,12 +449,24 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [ ] M0 · [ ] M1 · [ ] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [ ] M1 · [ ] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
 - 2026-12-01: Added UDF/SCHEMABINDING rules, blocker pass, fixture/test suite.
 - 2026-12-01: Added the Scoped Symbol Table, synonyms, stored-procedure contracts (calls, params, output params, result sets, INSERT…EXEC), call/data path kinds, and fixture scenario b2_06. T-SQL forbids column expressions as EXEC args, so column→callee lineage goes through variables or inherited temps.
+- 2026-12-03 **Baseline preflight** (manual, before M0; Ollama 0.40.20):
+  - `qwen3:8b` cold load 10.4 s; a 1-token warmup with `think:false` returned `OK` with no `thinking` field.
+  - `nomic-embed-text`: 768 dims, context 2048, cold load 1.3 s.
+  - A structured-output audit (AuditVerdict schema, 1,984 prompt tokens) took 27.9 s of prompt eval (**71 tok/s**) and generated 174 tokens in 6.4 s (**27 tok/s**), 36.9 s wall in total. The output was valid JSON and parsed.
+  - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
+  - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
+  - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-03 **M0 done.** `pytest`: 91 passed (live 1 passed). `python -m scripts.setup_env --warmup` → status ready, exit 0; ledger row in `data/perf_ledger.jsonl`:
+  - `qwen3:8b` (digest 500a1f067a9f) load 9.04 s; ~1k-token structured probe: 1,054 prompt tokens at **124.6 tok/s** (warm cache), 180 tokens generated at **29.4 tok/s**; output validates against AuditVerdict.
+  - `nomic-embed-text` 768 dims; both models 100 % GPU offload; 3.08 chars/token.
+  - Projected worst-case time-to-first-token ~58 s vs `generate_read_s` 180 s, so the timeouts stand.
+  - sqlglot spike finding: a multi-statement TVF keeps its `RETURNS @Result TABLE(...)` header, but only the first body statement attaches to the Create; the rest leak to top level. `functions.py` (M3) must split BEGIN…END bodies itself.
 - 2026-12-03: Added §9 (Ollama configuration, runtime tuning, structured output, slicing, queue, preflight, degraded mode, governance) and `test_ollama_config.py`.
   - Machine: Ryzen 7 5700X, 32 GB, RX 5500 XT → CPU inference, `num_thread` 8.
   - Qdrant already runs as `qdrant-local`; Ollama is to be installed natively.
@@ -1121,7 +1133,7 @@ class OllamaSettings(BaseModel):            # nested under AppSettings.ollama
     models: OllamaModels                    # embed, embed_dim, audit, audit_fallbacks, allowed_audit_models
     chat: ChatOptions                       # think, keep_alive, num_ctx, num_predict, num_thread, temperature, top_p, seed
     embed: EmbedOptions                     # num_ctx=2048, chunk_tokens=1500, keep_alive="10m"
-    budget: BudgetSettings                  # candidate_tokens=4500, context_lines=15, chars_per_token=3.2
+    budget: BudgetSettings                  # candidate_tokens=4500, context_lines=15, chars_per_token=3.0
     queue: QueueSettings                    # concurrency=1, max_retries=3, backoff_s=[1,2,4], auto_resume=True, health_poll_s=15
     governance: GovernanceSettings          # allow_any_model=False, allow_thinking=False, pin_digest=None
     auto_pull: bool = False
@@ -1169,12 +1181,12 @@ ollama:
     keep_alive: 10m
     num_ctx: 8192
     num_predict: 1024
-    num_thread: 8                          # this workstation: Ryzen 7 5700X = 8 physical cores (see §9.3)
+    num_thread: null                       # auto; full GPU offload measured. Use 8 (5700X physical cores) for CPU runs (§9.3)
     temperature: 0.1
     top_p: 0.9
     seed: 42
   embed: { num_ctx: 2048, chunk_tokens: 1500, keep_alive: 10m }
-  budget: { candidate_tokens: 4500, context_lines: 15, chars_per_token: 3.2 }
+  budget: { candidate_tokens: 4500, context_lines: 15, chars_per_token: 3.0 }
   queue: { concurrency: 1, max_retries: 3, backoff_s: [1, 2, 4], auto_resume: true, health_poll_s: 15 }
   governance: { allow_any_model: false, allow_thinking: false, pin_digest: null }
 ```
@@ -1197,19 +1209,19 @@ ollama:
 - **Model names** are normalized (`nomic-embed-text` ≡ `nomic-embed-text:latest`).
 
 ### 9.3 Runtime tuning (this workstation)
-- **Inference target:** CPU. The RX 5500 XT (gfx1012) isn't in Ollama's ROCm support list. Preflight reads `/api/ps` `size_vram` and reports `gpu_offload: false/true`, so this is confirmed rather than assumed.
-- **Threads:** `num_thread: 8`, one per physical core of the non-hybrid Ryzen 7 5700X. SMT siblings add little to llama.cpp matmul throughput and starve the OS/UI. Use 7 if the UI stutters during audits. The "8–10 P-cores" guidance applies to hybrid Intel parts and is documented as an alternative profile in `.env.example`.
+- **Inference target:** the GPU (RX 5500 XT), measured 2026-12-03: `size_vram` equals the model size, so the model is fully offloaded. Preflight reads `/api/ps` `size_vram` and reports `gpu_offload` on every run, because a larger fallback model (`qwen3:14b`, `30b-a3b`) or a bigger `num_ctx` will not fit in VRAM and spills to CPU.
+- **Threads:** `num_thread` only matters for CPU-resident layers. With full GPU offload it is left **unset** (auto) in `config/ollama.yaml`; `8` (one per physical core of the non-hybrid Ryzen 7 5700X) is the documented value for CPU spill or CPU-only runs. SMT siblings add little to llama.cpp matmul throughput and starve the OS/UI. Use 7 if the UI stutters during audits. The "8–10 P-cores" guidance applies to hybrid Intel parts and is documented as an alternative profile in `.env.example`.
 - **Memory (32 GB):**
   - `qwen3:8b` Q4 is ≈5 GB of weights, plus ≈1.2 GB KV cache at `num_ctx` 8192.
   - `nomic-embed-text` is ≈0.3 GB.
   - Both stay resident. Recommended server env (documented, not enforced): `OLLAMA_MAX_LOADED_MODELS=2`, `OLLAMA_NUM_PARALLEL=1`. `OLLAMA_KV_CACHE_TYPE=q8_0` with `OLLAMA_FLASH_ATTENTION=1` is optional and halves the KV cache.
   - Fallbacks: `qwen3:14b` (≈9 GB) is ~2× slower on CPU. `qwen3:30b-a3b` (MoE, ≈19 GB Q4, ~3B active) is often *faster per token on CPU* than 14b but uses most of the RAM headroom, so preflight warns if free RAM is under 22 GB.
 - **Budget arithmetic** for one audit (estimates): system + schema instructions ≈ 700, Known facts ≤ 400, Batch 2 statement ≤ 300, effective table DDL ≤ 600, candidate ≤ 4,500, reserved output (`num_predict`) 1,024. Total ≈ 7.5k < 8,192.
-- **Why the 180 s read timeout:** on CPU, prompt evaluation of ~6k tokens can take minutes before the first chunk arrives. The 180 s read timeout therefore covers time-to-first-token, and the 4,500-token candidate cap keeps it there. `setup_env --warmup` measures prompt and generation tokens/s, and preflight warns when the projected worst-case time-to-first-token exceeds the read timeout.
+- **Why the 180 s read timeout:** the measured prompt evaluation of ~71 tok/s means a full ~7.5k-token audit prompt takes ~105 s before the first chunk arrives (and much longer on CPU). The 180 s read timeout therefore covers time-to-first-token, and the 4,500-token candidate cap keeps it there. `setup_env --warmup` measures prompt and generation tokens/s, and preflight warns when the projected worst-case time-to-first-token exceeds the read timeout.
 - **`keep_alive: "10m"`** on both chat and embed keeps weights warm across an audit-all run. Each audit re-sends it, which extends the lease.
 
 ### 9.4 Context budgeting — AST-guided snippet slicer (`llm/budget.py`, `llm/slicer.py`)
-- **Token estimate:** `ceil(len(text) / chars_per_token)`, with `chars_per_token` 3.2 (conservative for SQL).
+- **Token estimate:** `ceil(len(text) / chars_per_token)`, with `chars_per_token` 3.0. The baseline measured 3.06 chars/token on T-SQL, chat-template tokens included.
   - After each response, the ratio is **calibrated** from Ollama's `prompt_eval_count` (EMA, clamped to 2.5–4.5) and persisted in the workspace.
   - If a response shows `prompt_eval_count > num_ctx − num_predict` (Ollama silently truncates), the audit is retried once with a 20 % smaller candidate budget, and the record is flagged `context_overflow_retry`.
 - **Slicing trigger:** the candidate definition is estimated at more than `candidate_tokens` (4,500).

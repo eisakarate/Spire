@@ -29,3 +29,8 @@ name                          size
 qwen3:8b                5225388164
 nomic-embed-text:latest  274302450
 ```
+
+Prompt Claude to run checks to verify installation and proceed.
+```
+Ollama is now installed and running on http://localhost:11434 with nomic-embed-text and qwen3:8b pulled. Run a non-destructive preflight check against http://localhost:11434/api/tags (and python -m scripts.setup_env --warmup if M0 is ready) to confirm both models are detected and record the baseline warmup metrics, then continue with the current milestone.
+```

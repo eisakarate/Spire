@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spire"
+version = "0.1.0"
+description = "T-SQL change-impact cascade analyzer (bipartite graph + HITS, Qdrant, local Ollama auditor)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "sqlglot==30.37.0",          # pinned: tests/test_tsql_parser.py::TestSqlglotContract locks its AST shapes
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "networkx>=3.4",
+    "pydantic>=2.8",
+    "python-dotenv>=1.0",
+    "PyYAML>=6.0",
+    "httpx>=0.28",
+    "qdrant-client>=1.12",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "respx>=0.22"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["spire*"]          # src/prototype is the frozen research code, not part of the package
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]            # makes `scripts` importable in tests
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = '-m "not integration and not live and not e2e and not sqlserver"'
+markers = [
+    "integration: needs a running Qdrant (qdrant-local container)",
+    "live: needs a running Ollama with the configured models",
+    "e2e: Playwright browser tests",
+    "sqlserver: optional SQL Server ground-truth tests",
+]
