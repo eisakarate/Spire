@@ -13,7 +13,9 @@ Impact travels three ways, and every path is labelled `path_kind`:
 - **data**: values flowing through temp/staging tables into persisted columns that other objects read
 - **call**: a callee proc breaking propagates to the procs that call it
 
-**Step 0 of implementation:** copy this plan to `PLAN.md` at the repo root, then tick milestones there (§7) as they land.
+Everything LLM-related goes through one typed configuration layer and one hardened client: model roles, timeouts, inference options, structured JSON output, token budgeting, queueing, preflight/auto-pull, degraded mode and model governance. That spec is **§9**.
+
+**Step 0 of implementation:** `PLAN.md` at the repo root mirrors this plan; tick milestones there (§7) as they land.
 
 ---
 
@@ -41,19 +43,21 @@ Impact travels three ways, and every path is labelled `path_kind`:
 | `visualize_graph.py`, `graph_generator.py` | **Replace** with the web UI | `spire/static/` |
 | `main.py`, `file_search.py` | **Replace** | `python -m spire analyze …`, `uvicorn spire.api.app:app` |
 
-### Local service / package readiness (checked 2026-12-01)
+### Local service / package readiness (re-checked 2026-12-03)
 | Item | Status | Action |
 |---|---|---|
 | Python | 3.14.0 | M0 confirms wheels for `qdrant-client`/`grpcio`/`pydantic-core`/`playwright`. Fallback: a `py -3.13` venv |
 | networkx 3.6.1, numpy 2.4.3, httpx 0.28.1 | installed | reuse |
-| sqlglot (pinned), scipy, fastapi, uvicorn, python-multipart, qdrant-client; dev: pytest, pytest-asyncio, respx, playwright | **missing** | `pyproject.toml` |
-| Docker | CLI 29.5.2, **daemon not running** | start Docker Desktop; `docker compose up -d qdrant` |
-| Ollama | **not installed / not listening on :11434** | install; `ollama pull qwen3:8b`, `ollama pull nomic-embed-text` |
+| sqlglot (pinned), scipy, fastapi, uvicorn, python-multipart, qdrant-client, **pydantic-settings[yaml]**; dev: pytest, pytest-asyncio, respx, playwright | **missing** | `pyproject.toml` |
+| Qdrant | **running** as container `qdrant-local` (`setup.notes.md`: `docker run … -p 6333:6333 -p 6334:6334 -v qdrant_data:/qdrant/storage qdrant/qdrant`), 0 collections | reuse; `docker-compose.yml` is only an optional equivalent |
+| Ollama | **not installed** (nothing on :11434) | native install per `setup.notes.md` (`irm https://ollama.com/install.ps1 \| iex`), then `python -m scripts.setup_env --pull-models` (§9.6) |
+| Hardware | Ryzen 7 5700X (8C/16T, **non-hybrid**), 32 GB RAM, Radeon RX 5500 XT | Expect **CPU inference**: the RX 5500 XT is not on Ollama's ROCm list, and preflight checks `size_vram` to confirm. Tuning is in §9.3 |
 
-The app **degrades gracefully**:
-- `/api/health` reports which services are down.
-- Search falls back to exact matching.
-- Audits fall back to the heuristic verdict.
+The app **degrades gracefully** (details in §9.7):
+- With Ollama down, ingestion, HITS and the deterministic blast radius still run.
+- Audit cards show **Pending Ollama**.
+- Embedding is deferred and backfilled later.
+- Search falls back to exact/lexical matching.
 - `SPIRE_FAKE_SERVICES=1` swaps in in-memory Qdrant, a hash embedder and a canned LLM, for demos and E2E tests.
 
 ---
@@ -61,9 +65,13 @@ The app **degrades gracefully**:
 ## 2. Directory & module layout
 
 ```
-pyproject.toml   docker-compose.yml (qdrant; optional "mssql" profile)   .env.example
+pyproject.toml   .env.example   docker-compose.yml (optional: qdrant + "mssql" profile)
+config/ollama.yaml                  # non-secret Ollama defaults (§9.1); env / .env override it
+scripts/__init__.py
+scripts/setup_env.py                # python -m scripts.setup_env [--pull-models] [--warmup] [--recreate-collection --yes] [--json]
 src/spire/
-  config.py  __main__.py            # Settings; CLI: analyze <batch1...> --migration <batch2...> [--json]
+  config.py                         # Pydantic Settings: AppSettings{ollama, qdrant, cascade, api} (§9.1)
+  __main__.py                       # CLI: analyze <batch1...> --migration <batch2...> [--json]
   sql/
     batching.py                     # split_go_batches(), SqlSourceFile, SqlBatch(file, start_line, text, sha)
     identifiers.py                  # canonicalize_*; 2/3/4-part names; current-database tracking (USE)
@@ -79,13 +87,24 @@ src/spire/
     batch1_loader.py  batch2_extractor.py  models.py
   graph/   model.py  builder.py  ranking.py  cascade.py  blockers.py  projection.py  snapshot.py
   vector/  embedder.py  qdrant_store.py  fake.py
-  llm/     ollama_client.py  prompts.py  auditor.py  fake.py
+  llm/
+    ollama_client.py                # async httpx client: chat (stream+format), embed, tags, show, ps, pull, version
+    payloads.py                     # build_chat_payload / build_embed_payload from Settings (single source of truth)
+    schema.py                       # AuditVerdict (LLM contract) + AuditRecord (server envelope)
+    budget.py                       # token estimator (+calibration), context budget
+    slicer.py                       # AST-guided snippet slicer (§9.4)
+    prompts.py                      # PROMPT_VERSION, system/user templates, Known facts
+    stream_extract.py               # incremental JSON scan: early severity + reason deltas
+    queue.py                        # priority audit queue, concurrency, retry/backoff, pending/resume
+    preflight.py                    # health/model/dimension checks, pull, warmup (shared by API + scripts)
+    auditor.py  fake.py
   api/     app.py  state.py  jobs.py  routes_{ingest,search,impact,audit,health}.py
   static/  index.html  styles.css  app.js
 tests/
   conftest.py
   fixtures/batch1/*.sql  fixtures/batch2/*.sql  fixtures/audit_cases/*.json  fixtures/expected/*.json
   test_tsql_parser.py  test_cascade_engine.py  test_hybrid_auditor.py  test_api_ui.py
+  test_ollama_config.py             # settings, payloads, slicer, AuditVerdict, failure handling, preflight (§9.9)
   test_sqlserver_oracle.py          # optional, marker "sqlserver"
 ```
 
@@ -269,7 +288,9 @@ Events are analysed against the Batch 1 baseline. A rolling catalog resolves nam
 ### 4.5 Qdrant collection `spire_objects`
 - Vectors: 768-dim, Cosine (nomic-embed-text with `search_document:`/`search_query:` prefixes).
 - Point id: `uuid5(node_id)`.
-- Long definitions are split into chunks on statement boundaries.
+- Vector size comes from `settings.ollama.embed_dim` (768) and is checked at startup against both the model (`/api/show` → `embedding_length`) and the existing collection (§9.6).
+- Long definitions are split into chunks on statement boundaries, at most `embed_chunk_tokens` (1,500) each, so they fit `embed_num_ctx` (2048).
+- Payload extra: `embed_status: indexed | pending_embeddings` (degraded mode, §9.7).
 
 Payload:
 ```json
@@ -289,12 +310,12 @@ Payload indexes:
 - bool: every `has_*`/`uses_*`/`is_*` flag
 - float: `hits_hub`
 
-### 4.6 Ollama auditor
-- `POST /api/chat` with `{"model":"qwen3:8b","stream":true,"think":false,"options":{"num_ctx":8192,"temperature":0.1}}` through `httpx.AsyncClient`; NDJSON is streamed.
+### 4.6 Ollama auditor (summary; full spec in §9)
+- `POST /api/chat`, streamed. The payload is built only by `llm/payloads.py` from Settings: top-level `think:false`, `keep_alive:"10m"`, `format: <AuditVerdict JSON Schema>`; `options` `{num_ctx 8192, num_predict 1024, temperature 0.1, top_p 0.9, seed 42, num_thread?}`.
 - **SQL context** is only:
   - the Batch 2 statement
   - the Batch 1 effective table DDL
-  - the candidate's definition (line-numbered, trimmed to ±15 lines around ref blocks above ~6.5k tokens)
+  - the candidate's definition, line-numbered and AST-sliced to ≤4,500 estimated tokens (§9.4)
 - A short **Known facts** list carries deterministic findings without extra SQL:
   - blockers
   - alias-resolved reference lines (`line 31: o.Status → dbo.orders.status`)
@@ -303,14 +324,17 @@ Payload indexes:
   - literal conflicts
   - call path, plus whether the call is in TRY/CATCH and the predicted callee severity
   - data path
-- The output uses the `VERDICT:` / `LINES:` / `REASONING:` / `REMEDIATION:` header lines. If they cannot be parsed, the verdict is `UNPARSED` and the heuristic badge stays.
-- Semaphore 1, FIFO. `needs_review` (dynamic SQL) candidates go first. Results are cached by `(event_id, node_id, sha(inputs))`.
+- **Output**: JSON constrained by Ollama's `format` to `AuditVerdict` (`severity`, `confidence`, `affected_lines`, `reason`, `suggested_tsql_fix`) and validated again with Pydantic. Invalid output → one retry, then status `unparsed`, keeping the heuristic badge (§9.5).
+- **Queue**: concurrency 1 by default, ordered by priority = hop decay × HITS authority (§9.5). Progress is streamed over SSE.
+- **Cache key**: `(event_id, node_id, model, model_digest, PROMPT_VERSION, options_hash, sha(inputs))`.
 
 ### 4.7 REST / SSE API
 | Method & path | Purpose |
 |---|---|
 | `GET /` | UI |
-| `GET /api/health` | service status |
+| `GET /api/health` | aggregate status: `{api, qdrant, ollama: "ready"\|"degraded"\|"offline", workspace}` |
+| `GET /api/health/ollama` | preflight report (§9.6): reachability, version, models present/resolved, digests, `embedding_length`, `context_length`, loaded models and VRAM, warnings |
+| `GET /api/audit/queue` / `POST /api/audit/queue/resume` | queue state (`queued/running/done/pending_ollama/failed`) / resume pending items once Ollama is back |
 | `POST /api/batches/1` / `POST /api/batches/2` (multipart `files[]`) | ingestion jobs (409 if Batch 2 comes before Batch 1; 415 if a file is not `.sql`) |
 | `GET /api/jobs/{id}/events` SSE | stages split→catalog→resolve→lineage→graph→hits→embed→index→events; `counts`, `warning`, `complete`, `error` |
 | `GET /api/summary` | counts, flags, events, top authority/hub |
@@ -318,7 +342,8 @@ Payload indexes:
 | `GET /api/nodes/{id}`, `/source`, `/call-graph?depth=3` | node card; source with highlights; caller/callee tree with arg bindings |
 | `GET /api/events` | event list |
 | `GET /api/events/{id}/blast-radius?max_hops=4&decay=0.6&data_paths=false` | `{event, target_authority, blockers, info, hops:{"1":[…],"2":[…],"3+":[…]}, edges}`; each node has `path_kind`, `paths`, `resolved_refs [{line, text, alias, binds_to}]` |
-| `GET /api/events/{id}/audit/{node_id}` SSE, `POST /api/events/{id}/audit-all` | LLM audit |
+| `GET /api/events/{id}/audit/{node_id}` SSE | one audit. Events: `audit_started`, `severity` (sent early, as soon as the streamed JSON contains it), `reason_delta`, `verdict{AuditRecord}`, `audit_error{kind}` |
+| `POST /api/events/{id}/audit-all` → `{job_id}`, progress on `/api/jobs/{id}/events` | queued audits. Events: `queued{order}`, per item the events above, `progress{done,total}`, `pending_ollama{remaining}` |
 
 ### 4.8 UI (`static/`, vanilla JS, no build)
 - **Ingestion panel**: two drop zones, per-stage progress, count chips (also synonyms, result sets, call edges).
@@ -327,7 +352,16 @@ Payload indexes:
   - a blocker strip and an info strip
   - Hop 1 / Hop 2 / Hop 3+ columns; cards have a path-kind icon (schema ◆ / data ⇢ / call ↑), impact, A/H, a severity badge and the path breadcrumb
   - hovering a breadcrumb shows alias bindings (`o → dbo.orders`, `CurrentStatus ← o.Status`)
-- **Inspector**: the Batch 2 statement next to the candidate definition, with **alias-resolved reference lines highlighted** and a tooltip per line showing the binding; streamed LLM reasoning; copyable remediation.
+- **Inspector**: the Batch 2 statement next to the candidate definition, with **alias-resolved reference lines highlighted** and a tooltip per line showing the binding. Below them:
+  - the streamed `reason` and a **confidence meter**
+  - `affected_lines` highlighted in a second colour
+  - copyable `suggested_tsql_fix`
+  - a "context sliced" notice listing the kept line ranges when §9.4 applied
+- **LLM status in the UI**:
+  - header shows the Ollama status pill (ready / degraded / offline), with the resolved audit model + digest on hover
+  - cards in the queue fill in live, highest priority first
+  - while Ollama is offline, cards show a grey **Pending Ollama** badge over the heuristic badge
+  - a **Resume audits** button appears when Ollama comes back (or audits resume automatically if `auto_resume`)
 
 ---
 
@@ -403,15 +437,15 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 
 | # | Build | Tests (pytest; unit unless marked) |
 |---|---|---|
-| **M0** Env & scaffold | `PLAN.md`, `pyproject.toml`, compose, skeleton, `.gitignore`; **sqlglot spike** | `test_tsql_parser.py::TestSqlglotContract` |
+| **M0** Env, config & preflight | `pyproject.toml`, skeleton, `.gitignore`. **Config layer**: `spire/config.py`, `config/ollama.yaml`, `.env.example`. **Preflight**: `llm/ollama_client.py` (tags/show/ps/pull/version/embed/chat basics), `llm/payloads.py`, `llm/preflight.py`, `scripts/setup_env.py`. Native Ollama install + `--pull-models --warmup`. **sqlglot spike** | `test_tsql_parser.py::TestSqlglotContract`; `test_ollama_config.py` groups A (settings/payloads) and D (preflight/setup_env); manual: `python -m scripts.setup_env --pull-models --warmup` exits 0 |
 | **M1** Batching & identifiers | `batching.py`, `identifiers.py`, `flags.py` | parser groups A–B |
 | **M2** Catalog + Scoped Symbol Table | `catalog.py`, `rewrite.py`, `symbols.py`, `lineage.py` (SELECT/DML/MERGE/OUTPUT, CTE/derived/APPLY, synonyms) | parser groups C–E; golden `expected/batch1_catalog.json` |
 | **M3** Program lineage | `functions.py`, `procedures.py`, `local_relations.py`, `dynamic_sql.py`, `batch1_loader.py` | parser groups F–L |
 | **M4** Graph + ranking | `graph/model.py`, `builder.py`, `ranking.py`, `projection.py`, `snapshot.py` | cascade groups A–B |
 | **M5** Batch 2 + blockers + cascade + CLI | `batch2_extractor.py`, `blockers.py`, `cascade.py`, `__main__.py` | parser group M; cascade groups C–H (data-driven `expected/b2_*.json`) |
 | **M6** Qdrant | `embedder.py`, `qdrant_store.py`, `vector/fake.py` | hybrid groups A–B |
-| **M7** Ollama auditor | `ollama_client.py`, `prompts.py`, `auditor.py`, `llm/fake.py` | hybrid groups C–D |
-| **M8** FastAPI | `api/*` | api_ui group A |
+| **M7** Ollama auditor | `schema.py`, `budget.py`, `slicer.py`, `prompts.py`, `stream_extract.py`, `queue.py`, `auditor.py`, `llm/fake.py` | `test_ollama_config.py` groups B (slicer) and C (AuditVerdict, failures, queue); hybrid groups C–D |
+| **M8** FastAPI | `api/*`, lifespan preflight + health poller + resume (§9.6–9.7) | api_ui group A; `test_ollama_config.py` group E (degraded mode) |
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
@@ -421,6 +455,11 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
 - 2026-12-01: Added UDF/SCHEMABINDING rules, blocker pass, fixture/test suite.
 - 2026-12-01: Added the Scoped Symbol Table, synonyms, stored-procedure contracts (calls, params, output params, result sets, INSERT…EXEC), call/data path kinds, and fixture scenario b2_06. T-SQL forbids column expressions as EXEC args, so column→callee lineage goes through variables or inherited temps.
+- 2026-12-03: Added §9 (Ollama configuration, runtime tuning, structured output, slicing, queue, preflight, degraded mode, governance) and `test_ollama_config.py`.
+  - Machine: Ryzen 7 5700X, 32 GB, RX 5500 XT → CPU inference, `num_thread` 8.
+  - Qdrant already runs as `qdrant-local`; Ollama is to be installed natively.
+  - The structured `format` JSON replaces the earlier `VERDICT:` header protocol.
+  - `think`, `keep_alive` and `format` are **top-level** `/api/chat` fields, not `options`.
 
 ---
 
@@ -429,9 +468,9 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 ### 8.0 Layers, markers & commands
 | Layer | Marker | Needs | Run |
 |---|---|---|---|
-| Parser / lineage / graph / cascade / prompts / API (fakes) / static UI | *(default)* | nothing | `pytest` |
-| Qdrant container | `integration` | `docker compose up -d qdrant` | `pytest -m integration` |
-| Ollama model | `live` | Ollama + models | `pytest -m live` |
+| Parser / lineage / graph / cascade / prompts / Ollama config, slicer and failure handling (respx) / API (fakes) / static UI | *(default)* | nothing | `pytest` |
+| Qdrant container | `integration` | `qdrant-local` running (or `docker compose up -d qdrant`) | `pytest -m integration` |
+| Ollama model | `live` | native Ollama + `qwen3:8b` + `nomic-embed-text` (`python -m scripts.setup_env --pull-models`) | `pytest -m live` |
 | Browser E2E | `e2e` | `playwright install chromium` | `pytest -m e2e` |
 | SQL Server ground truth (optional) | `sqlserver` | `docker compose --profile mssql up -d` | `pytest -m sqlserver` |
 
@@ -917,7 +956,7 @@ GO
   - `usp_runnightlybatch` → SOFT_IMPACT
   - `usp_getcustomerstatusreport` → SOFT_IMPACT
 
-**`audit_cases/*.json`** (`{event_file, event_index, candidate_node, expected_verdict, expected_line_contains}`):
+**`audit_cases/*.json`** (`{event_file, event_index, candidate_node, expected_severity, expected_line_contains, canned_response}`; `canned_response` is a valid `AuditVerdict` JSON used by mock tests):
 - `hard_trigger_rename`
 - `soft_itvf_type_change`
 - `fp_dynamic_search`
@@ -1028,11 +1067,10 @@ GO
   - request body options
   - the prompt holds **only** the 3 SQL parts plus Known facts. For b2_06 × runnightlybatch the facts list the call path, the callee's predicted severity and `caught_by_try`, while **the callee's SQL is absent**
   - the alias-binding facts appear for refreshstatusranking
-  - trimming; NDJSON order
-  - all 6 `audit_cases` canned replies parse; malformed reply → `UNPARSED`
-  - disconnect → `error`; cache; semaphore
-  - **audit-all queues `needs_review` (dynamic SQL) candidates first**
-- **D Ollama live** (`live`): all 6 `audit_cases`, majority of 3 runs must match `expected_verdict` and `expected_line_contains`.
+  - all 6 `audit_cases` canned `AuditVerdict` streams parse to the expected severity, and `affected_lines` map back to the expected source lines
+  - cache key changes when model digest, `PROMPT_VERSION` or options change
+  - (payloads, slicing, failure handling and queue ordering are in `test_ollama_config.py`, §9.9)
+- **D Ollama live** (`live`): all 6 `audit_cases`; the majority of 3 runs must match `expected_severity`, and `affected_lines`/`reason` must contain `expected_line_contains`. Every response validates against `AuditVerdict`, and `prompt_eval_count` ≤ `num_ctx − num_predict`.
 
 **D. `test_api_ui.py`**
 - **A API** (fake services):
@@ -1041,7 +1079,8 @@ GO
   - `/events/{b2_06}/blast-radius` equals `expected/b2_06.json`, incl. `path_kind` and `resolved_refs` (`o → dbo.orders`)
   - `/nodes/proc:dbo.usp_runnightlybatch/call-graph` returns the callee tree with arg/output bindings
   - search filters `insert_exec`, `SYNONYM`
-  - audit SSE (token → verdict, cache, refresh); 409/415/warnings; health with services down
+  - audit SSE (`audit_started` → `severity` → `reason_delta`… → `verdict`; cache; refresh); audit-all event order follows the §9.5 priority
+  - 409/415/warnings; `/api/health` and `/api/health/ollama` with services down
 - **B Static UI:** landmark ids (+ `#call-tree`); CSS light/dark; no external CDN URLs.
 - **C Browser E2E** (Playwright, fake services):
   1. upload Batch 1 → chips show 7 tables / 10 procs / 2 synonyms
@@ -1051,6 +1090,7 @@ GO
   5. open `usp_refreshstatusranking` → the highlighted lines include the CTE line and the `<> 'Closed'` line; streamed text; badge fills; Copy works
   6. explorer call tree for `usp_runnightlybatch`
   7. the *Dynamic SQL* filter → 1 result
+  8. with the fake LLM switched **offline**: ingest + blast radius still render, cards show **Pending Ollama**, the status pill reads "offline". Switch it back online, click **Resume audits**, and the cards fill in, highest priority first
 - **E Optional SQL Server oracle** (`sqlserver`):
   - Apply Batch 1. Each Batch 2 statement runs in `BEGIN TRAN … ROLLBACK`; an error is raised **iff** blockers were predicted.
   - b2_06 with sample rows (`Status='Open'`) also confirms the `literal_type_conflict` runtime error by executing `usp_GetOrdersByStatus 'Open'` after the type change, with the blockers dropped inside the transaction.
@@ -1060,5 +1100,314 @@ GO
 Run `uvicorn spire.api.app:app --reload` with real services:
 - repeat the E2E steps by hand
 - check the 6 golden LLM verdicts
-- stop Ollama and check the heuristic fallback
+- stop Ollama and check the heuristic fallback, Pending Ollama badges and Resume
 - check keyboard navigation
+- record the `setup_env --warmup` timings (load time, prompt tokens/s, generation tokens/s) in the notes log so timeouts can be re-tuned
+
+---
+
+## 9. Ollama Configuration, Runtime Tuning & Model Governance
+
+### 9.1 Configuration layer (`src/spire/config.py`, `config/ollama.yaml`, `.env`)
+- **Library:** `pydantic-settings` with its built-in `YamlConfigSettingsSource`.
+- **Location:** the settings module lives at `src/spire/config.py` (imported as `spire.config`), not a bare `src/config.py`. With the src layout, a bare top-level `config` module would collide with other packages.
+- **Precedence** (highest first): constructor kwargs (tests) → process env → `.env` → `config/ollama.yaml` → code defaults.
+- **Effective config:** `AppSettings.describe()` prints the effective value and the **source** of each field (used by `setup_env` and `/api/health/ollama`).
+
+```python
+class OllamaSettings(BaseModel):            # nested under AppSettings.ollama
+    base_url: AnyHttpUrl = "http://localhost:11434"
+    timeouts: OllamaTimeouts                # connect_s=5, embed_read_s=30, generate_read_s=180, generate_total_s=900
+    models: OllamaModels                    # embed, embed_dim, audit, audit_fallbacks, allowed_audit_models
+    chat: ChatOptions                       # think, keep_alive, num_ctx, num_predict, num_thread, temperature, top_p, seed
+    embed: EmbedOptions                     # num_ctx=2048, chunk_tokens=1500, keep_alive="10m"
+    budget: BudgetSettings                  # candidate_tokens=4500, context_lines=15, chars_per_token=3.2
+    queue: QueueSettings                    # concurrency=1, max_retries=3, backoff_s=[1,2,4], auto_resume=True, health_poll_s=15
+    governance: GovernanceSettings          # allow_any_model=False, allow_thinking=False, pin_digest=None
+    auto_pull: bool = False
+```
+
+| Field | Flat env var (alias) | YAML key | Default | Validation |
+|---|---|---|---|---|
+| base URL | `OLLAMA_BASE_URL` | `ollama.base_url` | `http://localhost:11434` | URL; a warning if not loopback |
+| connect timeout | `OLLAMA_CONNECT_TIMEOUT` | `ollama.timeouts.connect_s` | 5 | 1–60 |
+| embed read timeout | `OLLAMA_EMBED_TIMEOUT` | `ollama.timeouts.embed_read_s` | 30 | 5–300 |
+| generation read timeout (max silence between stream chunks, **incl. time-to-first-token**) | `OLLAMA_GENERATE_TIMEOUT` | `ollama.timeouts.generate_read_s` | 180 | 30–1800 |
+| generation total cap per audit | `OLLAMA_GENERATE_TOTAL_TIMEOUT` | `ollama.timeouts.generate_total_s` | 900 | ≥ read timeout |
+| embed model | `OLLAMA_EMBED_MODEL` | `ollama.models.embed` | `nomic-embed-text` | |
+| embed dim | `OLLAMA_EMBED_DIM` | `ollama.models.embed_dim` | 768 | must equal model `embedding_length` and Qdrant vector size (§9.6) |
+| audit model | `OLLAMA_AUDIT_MODEL` | `ollama.models.audit` | `qwen3:8b` | must be in `allowed_audit_models` unless `allow_any_model` |
+| fallbacks | `OLLAMA_AUDIT_FALLBACK_MODELS` (comma list) | `ollama.models.audit_fallbacks` | `[]` (suggested: `qwen3:14b`, `qwen3:30b-a3b`) | each must be allow-listed |
+| allow-list | — | `ollama.models.allowed_audit_models` | `[qwen3:8b, qwen3:14b, qwen3:30b-a3b]` | |
+| think | `OLLAMA_THINK` | `ollama.chat.think` | `false` | `true` is rejected unless `governance.allow_thinking` |
+| keep_alive | `OLLAMA_KEEP_ALIVE` | `ollama.chat.keep_alive` | `"10m"` | duration (`\d+(s\|m\|h)`), `0`, or `-1` |
+| num_ctx | `OLLAMA_NUM_CTX` | `ollama.chat.num_ctx` | 8192 | 2048–32768, and ≤ model `context_length` |
+| num_predict | `OLLAMA_NUM_PREDICT` | `ollama.chat.num_predict` | 1024 | 128–4096, and < num_ctx/4 |
+| num_thread | `OLLAMA_NUM_THREAD` | `ollama.chat.num_thread` | unset (auto) | `0`/empty → unset (omitted from payload). Must be ≤ `os.cpu_count()`; a warning if > physical cores |
+| temperature | `OLLAMA_TEMPERATURE` | `ollama.chat.temperature` | 0.1 | 0–1 |
+| top_p | `OLLAMA_TOP_P` | `ollama.chat.top_p` | 0.9 | 0–1 |
+| seed | `OLLAMA_SEED` | `ollama.chat.seed` | 42 | int; makes reruns reproducible |
+| candidate budget | `OLLAMA_CANDIDATE_TOKENS` | `ollama.budget.candidate_tokens` | 4500 | < num_ctx − num_predict − fixed parts |
+| concurrency | `OLLAMA_AUDIT_CONCURRENCY` | `ollama.queue.concurrency` | 1 | 1–4; >1 needs the server's `OLLAMA_NUM_PARALLEL` ≥ it |
+| auto-pull on startup | `OLLAMA_AUTO_PULL` | `ollama.auto_pull` | false | |
+
+Fields without a flat alias use `OLLAMA__<SECTION>__<FIELD>` (nested delimiter `__`). Qdrant (`QDRANT_URL` = `http://localhost:6333`, `QDRANT_COLLECTION` = `spire_objects`) and cascade defaults live alongside in `AppSettings`.
+
+**`config/ollama.yaml` (committed; no secrets)**
+```yaml
+ollama:
+  base_url: http://localhost:11434
+  timeouts: { connect_s: 5, embed_read_s: 30, generate_read_s: 180, generate_total_s: 900 }
+  models:
+    embed: nomic-embed-text
+    embed_dim: 768
+    audit: qwen3:8b
+    audit_fallbacks: []                    # e.g. [qwen3:14b] or [qwen3:30b-a3b]
+    allowed_audit_models: [qwen3:8b, qwen3:14b, qwen3:30b-a3b]
+  chat:
+    think: false
+    keep_alive: 10m
+    num_ctx: 8192
+    num_predict: 1024
+    num_thread: 8                          # this workstation: Ryzen 7 5700X = 8 physical cores (see §9.3)
+    temperature: 0.1
+    top_p: 0.9
+    seed: 42
+  embed: { num_ctx: 2048, chunk_tokens: 1500, keep_alive: 10m }
+  budget: { candidate_tokens: 4500, context_lines: 15, chars_per_token: 3.2 }
+  queue: { concurrency: 1, max_retries: 3, backoff_s: [1, 2, 4], auto_resume: true, health_poll_s: 15 }
+  governance: { allow_any_model: false, allow_thinking: false, pin_digest: null }
+```
+
+### 9.2 Request payloads (`llm/payloads.py`, the only place payloads are built)
+```jsonc
+// POST /api/chat
+{ "model": "<resolved audit model>", "stream": true,
+  "think": false,                          // top-level in Ollama's API (not an option)
+  "keep_alive": "10m",                     // top-level
+  "format": { /* AuditVerdict.model_json_schema() */ },
+  "messages": [ {"role":"system","content":"…"}, {"role":"user","content":"…"} ],
+  "options": { "num_ctx": 8192, "num_predict": 1024, "temperature": 0.1, "top_p": 0.9, "seed": 42,
+               "num_thread": 8 } }         // num_thread omitted when unset
+// POST /api/embed
+{ "model": "nomic-embed-text", "input": ["search_document: …", …], "truncate": true,
+  "keep_alive": "10m", "options": { "num_ctx": 2048 } }
+```
+- **httpx timeouts:** chat uses `httpx.Timeout(connect=5, read=180, write=30, pool=5)`; embed uses `read=30`. `generate_total_s` is enforced with `asyncio.timeout()` around the whole stream.
+- **Model names** are normalized (`nomic-embed-text` ≡ `nomic-embed-text:latest`).
+
+### 9.3 Runtime tuning (this workstation)
+- **Inference target:** CPU. The RX 5500 XT (gfx1012) isn't in Ollama's ROCm support list. Preflight reads `/api/ps` `size_vram` and reports `gpu_offload: false/true`, so this is confirmed rather than assumed.
+- **Threads:** `num_thread: 8`, one per physical core of the non-hybrid Ryzen 7 5700X. SMT siblings add little to llama.cpp matmul throughput and starve the OS/UI. Use 7 if the UI stutters during audits. The "8–10 P-cores" guidance applies to hybrid Intel parts and is documented as an alternative profile in `.env.example`.
+- **Memory (32 GB):**
+  - `qwen3:8b` Q4 is ≈5 GB of weights, plus ≈1.2 GB KV cache at `num_ctx` 8192.
+  - `nomic-embed-text` is ≈0.3 GB.
+  - Both stay resident. Recommended server env (documented, not enforced): `OLLAMA_MAX_LOADED_MODELS=2`, `OLLAMA_NUM_PARALLEL=1`. `OLLAMA_KV_CACHE_TYPE=q8_0` with `OLLAMA_FLASH_ATTENTION=1` is optional and halves the KV cache.
+  - Fallbacks: `qwen3:14b` (≈9 GB) is ~2× slower on CPU. `qwen3:30b-a3b` (MoE, ≈19 GB Q4, ~3B active) is often *faster per token on CPU* than 14b but uses most of the RAM headroom, so preflight warns if free RAM is under 22 GB.
+- **Budget arithmetic** for one audit (estimates): system + schema instructions ≈ 700, Known facts ≤ 400, Batch 2 statement ≤ 300, effective table DDL ≤ 600, candidate ≤ 4,500, reserved output (`num_predict`) 1,024. Total ≈ 7.5k < 8,192.
+- **Why the 180 s read timeout:** on CPU, prompt evaluation of ~6k tokens can take minutes before the first chunk arrives. The 180 s read timeout therefore covers time-to-first-token, and the 4,500-token candidate cap keeps it there. `setup_env --warmup` measures prompt and generation tokens/s, and preflight warns when the projected worst-case time-to-first-token exceeds the read timeout.
+- **`keep_alive: "10m"`** on both chat and embed keeps weights warm across an audit-all run. Each audit re-sends it, which extends the lease.
+
+### 9.4 Context budgeting — AST-guided snippet slicer (`llm/budget.py`, `llm/slicer.py`)
+- **Token estimate:** `ceil(len(text) / chars_per_token)`, with `chars_per_token` 3.2 (conservative for SQL).
+  - After each response, the ratio is **calibrated** from Ollama's `prompt_eval_count` (EMA, clamped to 2.5–4.5) and persisted in the workspace.
+  - If a response shows `prompt_eval_count > num_ctx − num_predict` (Ollama silently truncates), the audit is retried once with a 20 % smaller candidate budget, and the record is flagged `context_overflow_retry`.
+- **Slicing trigger:** the candidate definition is estimated at more than `candidate_tokens` (4,500).
+- **Inputs:** the statement spans that lineage already produced (each top-level and nested statement has file-absolute `start_line`/`end_line`), the resolved refs for this event, and the program's symbol table.
+- **Keep set** (line ranges, merged):
+  1. **Header**: from `CREATE …` through `AS`/`BEGIN`, including the parameter list.
+  2. **Every `DECLARE`** (scalar variables, table variables) and every `CREATE TABLE #…`. These are short and they define the types the model must reason about.
+  3. **Target statements**: every statement with a resolved ref to the mutated table/column. Matching uses canonical ids, so aliases, synonyms and CTE names all count.
+  4. **Transitive statements**: statements that read or write a local relation or variable whose `derives` include the target (e.g. the `INSERT INTO dbo.OrderSummary … FROM #TempOrders` step).
+  5. **Whole CTE chains** for any target statement that starts with `WITH` (every CTE on the alias chain, not just the final SELECT).
+  6. **Context:** `context_lines` (15) around each kept statement range.
+  7. **Callee/TRY markers:** the `BEGIN TRY`/`BEGIN CATCH` lines enclosing kept EXEC statements.
+- **Rendering:** kept ranges show their **original line numbers**. Gaps become `-- … lines N–M omitted (k statements, none reference dbo.orders.status) …`.
+- **Degradation ladder** (until under budget):
+  1. context ±15 → ±5 → 0
+  2. drop DECLAREs unrelated to the target lineage
+  3. collapse long `IN (…)`/`VALUES` lists inside kept statements
+  4. hard-truncate the remaining target statements, keeping the earliest and the highest-severity ones (literal/positional conflicts first), and set `context_truncated: true`
+
+  The UI shows the kept ranges. When `context_truncated` is set, confidence is capped at 0.6 in the record.
+- **Deterministic:** the same inputs give the same slice, and the slice hash is part of the cache key.
+
+### 9.5 Structured output, streaming & the audit queue
+**LLM contract (`llm/schema.py`)**
+```python
+class AuditVerdict(BaseModel):                       # sent as Ollama `format`; property order = emit order
+    model_config = ConfigDict(extra="forbid")
+    severity: Literal["HARD_BREAK", "SOFT_IMPACT", "FALSE_POSITIVE"]
+    confidence: float = Field(ge=0.0, le=1.0)
+    affected_lines: list[int] = Field(default_factory=list, max_length=50)
+    reason: str = Field(min_length=1, max_length=2000)
+    suggested_tsql_fix: str | None = None
+
+class AuditRecord(BaseModel):                        # server envelope, what the API/UI/cache store
+    event_id: str; node_id: str
+    status: Literal["done", "pending_ollama", "failed", "unparsed", "skipped"]
+    source: Literal["llm", "heuristic"]
+    verdict: AuditVerdict | None; heuristic_severity: str
+    model: str; model_digest: str; prompt_version: str; options_hash: str
+    sliced_ranges: list[tuple[int, int]] | None; context_truncated: bool
+    prompt_eval_count: int | None; eval_count: int | None
+    load_ms: int | None; prompt_ms: int | None; eval_ms: int | None
+    error: dict | None; cached: bool; created_at: datetime
+```
+- **Post-validation** beyond the schema (Ollama's grammar may not enforce numeric bounds):
+  - `affected_lines` are filtered to the candidate's actual line range; out-of-range ones are dropped and a `warning` is recorded.
+  - `confidence` is clamped.
+  - `suggested_tsql_fix` is parsed with sqlglot (`read="tsql"`); if it fails to parse it is kept, marked `fix_unparsed`, and shown with a caution.
+- **Streaming:** chunks are JSON fragments. `stream_extract.py` is an incremental scanner (string- and escape-aware) that:
+  - emits `severity` as soon as its value closes (it is the first property, so the badge appears within the first few tokens)
+  - then emits `reason_delta` text as the `reason` string grows
+  - assembles the full document and validates it at `done`
+- **Failure handling:**
+  | Failure | Handling |
+  |---|---|
+  | `done_reason: "length"` (hit `num_predict`) or invalid JSON | 1 retry with `num_predict ×1.5` (capped), then `unparsed` with the heuristic shown |
+  | `ConnectError`, `ConnectTimeout`, HTTP 503 | backoff 1 s / 2 s / 4 s, then `pending_ollama`; the item stays queued for resume |
+  | `ReadTimeout` (silence > 180 s) or total cap exceeded | `failed{kind:"timeout"}` with a Retry action, and a perf warning is logged |
+  | HTTP 404 / "model not found" | `pending_ollama{kind:"model_missing"}`; health shows the `setup_env --pull-models` hint |
+  | Other 4xx/5xx | `failed{kind:"http", status}` |
+- **Queue (`llm/queue.py`):**
+  - An `asyncio.PriorityQueue` with one worker by default (`concurrency` 1). Items are de-duplicated by cache key, and cache hits complete immediately (`cached: true`).
+  - Priority (higher first) = `decay^(hop−1) × (0.5 + 0.5·hits_authority) × sev_w × review_w`:
+    - `decay` = cascade decay (0.6)
+    - `sev_w`: 1.2 if heuristic hard, 1.0 if soft
+    - `review_w`: 1.15 for `needs_review` (dynamic SQL)
+    - ties: higher `hits_hub`, then node id
+  - This reads "Hop Distance × HITS Authority" as *nearer and more central first*: a raw `hop × authority` product would put far-away objects first.
+  - SSE events: `queued{order}` → per item `audit_started` → `severity` → `reason_delta`* → `verdict`, or `audit_error`; then `progress{done,total}`. When Ollama goes down mid-run, the remaining items move to `pending_ollama` and one `pending_ollama{remaining}` event is sent.
+
+### 9.6 Preflight, auto-pull & startup lifecycle (`llm/preflight.py`, `scripts/setup_env.py`)
+**Preflight checks** (shared by the API and the CLI; each result is `ok | warn | fail` with a message):
+1. **Reachability:** `GET /api/version`. If it fails, report `offline` with the native install hint from `setup.notes.md`.
+2. **Runtime:**
+   - **Native vs. container:** CLI only, best effort. A `docker ps` container from `ollama/ollama` publishing 11434 gives a `warn`: native is preferred on Windows/macOS to avoid WSL2/VM memory and CPU overhead.
+   - **Loopback:** a `warn` if `base_url` is not loopback.
+3. **Models:** `GET /api/tags`. Is the embed model present? Is the audit model present? If not, use the first present allow-listed fallback (`resolved_audit_model`), else `fail(model_missing)`. Record each `digest`. If `governance.pin_digest` is set and differs, that's a `fail`.
+4. **Model metadata:** `POST /api/show`.
+   - Embed `embedding_length` must equal `embed_dim` (768).
+   - Audit `context_length` must be ≥ `num_ctx`.
+   - Capabilities include `completion`; the embed model includes `embedding`.
+5. **Resources:** `GET /api/ps` gives loaded models, `size_vram` (GPU offload) and `expires_at`. Free RAM is checked against the model size plus KV estimate (`warn` under it, with the 30b-a3b rule from §9.3).
+6. **Qdrant dimension guard:** if collection `spire_objects` exists, its vector size must equal `embed_dim`. On a mismatch, **indexing is disabled** (never auto-recreated) and the report points at `setup_env --recreate-collection --yes`.
+7. **Warmup** (CLI `--warmup`, or API when `auto_pull`):
+   - `/api/chat` with `think:false`, `num_predict:1`, the configured `keep_alive`, and a trivial prompt. This records `load_duration` and checks the response is well formed.
+   - `/api/embed` of `"search_query: ping"`. The length must be 768.
+   - A timed 1k-token prompt measures prompt tokens/s and generation tokens/s, which feed the §9.3 time-to-first-token projection.
+
+**`python -m scripts.setup_env`** (run from the repo root):
+- **Flags:** `--pull-models` (`POST /api/pull` streaming; logs status, digest and `completed/total` % per layer; idempotent), `--warmup`, `--recreate-collection --yes` (destructive; needs both flags), `--json` (machine-readable report), `--config PATH`.
+- **Steps, in order:** print effective config with sources, run checks 1–6, pull if asked, warm up if asked, print a summary table.
+- **Exit codes:** 0 = ready, 1 = warnings only, 2 = blocking failure.
+
+**FastAPI lifespan**:
+1. Load settings and fail fast on validation errors.
+2. Create two `httpx.AsyncClient`s (chat and embed timeouts).
+3. Start preflight as a **background task**, so startup never blocks or fails on Ollama, and publish `app.state.ollama_status`.
+4. Start the health poller (`health_poll_s` 15). On an `offline → ready` transition it re-runs checks 3–6 and, if `auto_resume`, resumes the audit queue and the **embedding backfill** of `pending_embeddings` points.
+5. If `auto_pull` is true and models are missing, pull them in the background with progress on `/api/health/ollama`. It is off by default because the pulls are multi-GB.
+
+### 9.7 Degraded mode
+| Capability | Ollama offline / model missing |
+|---|---|
+| Batch 1/2 ingestion, catalog, lineage, graph, HITS, blockers, blast radius | **Unaffected** (no LLM dependency); results are identical to an online run |
+| Embedding / Qdrant indexing | stage reported as `skipped (ollama offline)`; objects queued as `pending_embeddings`, backfilled on recovery |
+| Search | exact identifier search plus a lexical fallback (token match over names/definitions, ranked by HITS); semantic mode is disabled with a notice |
+| Audits | records `pending_ollama`; the UI shows **Pending Ollama** with the heuristic badge underneath; resumed manually (`POST /api/audit/queue/resume`) or automatically |
+| Health | `/api/health` → `ollama: "offline"`; `/api/health/ollama` gives the full report and remediation hints |
+
+### 9.8 Model governance
+- **Allow-list:** only allow-listed audit models are used. An unknown `OLLAMA_AUDIT_MODEL` fails validation unless `allow_any_model` is set, which guards against typos silently pulling a different model.
+- **Thinking:** `think:false` is enforced. Enabling thinking needs `allow_thinking` and is logged as a governance warning, because `<think>` output can break the `format` stream budget.
+- **Digest tracking:**
+  - `model_digest` (from `/api/tags`) is stored on every `AuditRecord` and is part of the cache key, so a re-pulled or updated model invalidates cached verdicts.
+  - An optional `pin_digest` refuses to audit with any other digest.
+- **Prompt versioning:** a `PROMPT_VERSION` constant (e.g. `audit-v1`) is stored per record and is part of the cache key. Changing prompts or the schema bumps it.
+- **Reproducibility:** `seed` + `temperature` 0.1 + `top_p` 0.9, plus an `options_hash` per record. A **"re-audit with fallback model"** action is available in the inspector for second opinions; both records are kept.
+- **Performance ledger:** per-audit `prompt_eval_count`, `eval_count`, load/prompt/eval ms. `/api/summary` shows averages and p95 per model, which is used to retune `num_thread`, the budget and the timeouts.
+- **Data locality:** all calls go only to `base_url` (loopback by default). No SQL leaves the machine; a non-loopback `base_url` gives a `warn` in preflight and in the UI.
+
+### 9.9 `tests/test_ollama_config.py`
+**A. Settings & payloads** (unit):
+- Defaults: `num_ctx`=8192, `think` is False, `keep_alive`="10m", `temperature`=0.1, `top_p`=0.9, `num_thread` unset, timeouts 5/30/180.
+- Loading `config/ollama.yaml` from a temp dir. Precedence: env > `.env` > YAML > defaults, with each flat alias (`OLLAMA_BASE_URL`, `OLLAMA_NUM_THREAD`, `OLLAMA_NUM_CTX`, `OLLAMA_AUDIT_MODEL`, …) and one nested `OLLAMA__QUEUE__CONCURRENCY` override. `describe()` reports the right source per field.
+- Validation errors:
+  - `num_ctx` 1024
+  - `temperature` 1.5
+  - bad `keep_alive` "ten minutes"
+  - `num_predict` ≥ num_ctx/4
+  - non-allow-listed audit model
+  - `think=true` without `allow_thinking`
+  - `num_thread` > `cpu_count`
+- `num_thread` "0"/"" → unset → **absent from the payload**; > physical cores → warning.
+- `build_chat_payload`:
+  - `think`, `keep_alive`, `format`, `stream` are **top-level**
+  - `options` has exactly `{num_ctx, num_predict, temperature, top_p, seed[, num_thread]}`
+  - `format` equals `AuditVerdict.model_json_schema()` with properties in emit order
+- `build_embed_payload`: prefixes, `truncate`, `num_ctx` 2048.
+- httpx `Timeout` objects for chat vs embed. Model-name normalization (`:latest`).
+- Fallback resolution against a fake `/api/tags`: primary present; primary missing → first allow-listed fallback; none → `model_missing`.
+
+**B. Slicer** (unit):
+- A deterministic generator builds a **1,000-line procedure** containing:
+  - a header with 6 params, 40 `DECLARE`s and 2 `CREATE TABLE #…`
+  - a 2-level CTE whose alias chain ends in `dbo.Orders.Status`
+  - target refs at ~L120 (alias `o.Status`), ~L640 (`UPDATE o SET o.Status …`) and ~L910 (through `#TempOrders`)
+  - ~900 lines of unrelated filler statements
+- Assertions:
+  - estimated candidate tokens ≤ 4,500, and the full prompt ≤ `num_ctx − num_predict`
+  - **every `DECLARE` line and `CREATE TABLE #` line kept**
+  - **every line referencing the target table/column kept**, via aliases, CTE chain and `#TempOrders` transitive statements alike
+  - ±15 context present
+  - elision markers carry correct `N–M` ranges and statement counts
+  - original line numbers preserved
+  - output is byte-identical across runs
+- Fixture procs under budget come back unchanged (no slicing).
+- **Ladder:** a proc with 400 target statements → context shrinks to 0 → unrelated DECLAREs dropped → `context_truncated=true`, while the highest-severity statements are kept.
+- Calibration: feeding `prompt_eval_count` values updates `chars_per_token` via EMA within the 2.5–4.5 clamp. An overflow response (`prompt_eval_count` > budget) triggers one retry with a 20 % smaller budget.
+
+**C. AuditVerdict, streaming & failure handling** (unit, respx):
+- A valid NDJSON stream of JSON fragments yields `severity` before any `reason_delta`; the concatenated reason is correct; the final `AuditVerdict` validates.
+- `stream_extract` handles escaped quotes, `\n` and unicode in `reason`.
+- Schema violations → retry, then `unparsed` with the heuristic kept:
+  - extra key
+  - severity `"MAYBE"`
+  - confidence 1.4 (clamp vs. reject policy asserted)
+  - missing `reason`
+- `affected_lines` outside the candidate range are dropped with a warning. `suggested_tsql_fix` that sqlglot can't parse gives `fix_unparsed`.
+- `done_reason:"length"` with truncated JSON → one retry with a larger `num_predict`.
+- **Connection timeout** (`httpx.ConnectTimeout`) and **HTTP 503**: 3 retries with the expected backoff schedule (patched sleep), then `pending_ollama`, and the item is still in the queue.
+- **ReadTimeout** (`generate_read_s` shrunk to 0.05 s against a stalled mock) → `failed{timeout}`. HTTP 404 "model not found" → `pending_ollama{model_missing}`.
+- Queue:
+  - the priority order for the b2_06 blast radius matches the hand-computed list
+  - concurrency 1 never overlaps requests (asserted by a mock that records in-flight count)
+  - dedupe by cache key; cache hit → `cached:true` with no HTTP call
+  - SSE event sequence per item
+  - Ollama going down mid-run → remaining items `pending_ollama` plus a single `pending_ollama{remaining}` event
+
+**D. Preflight & `setup_env`** (unit, respx + tmp settings):
+- All-good tags/show/ps → exit 0.
+- Missing `qwen3:8b` with `qwen3:14b` present → resolved fallback + warn (exit 1).
+- Nothing present + `--pull-models` → `/api/pull` streamed progress lines parsed and logged; afterwards the re-check passes.
+- `embedding_length` 1024 → fail (exit 2).
+- `context_length` 4096 < 8192 → fail.
+- Qdrant `:memory:` collection with size 1024 → indexing disabled + fail with the recreate hint; `--recreate-collection` without `--yes` refuses.
+- Warmup payload has `think:false`, `num_predict:1`, the `keep_alive`; the embed check asserts 768.
+- Digest pin mismatch → fail.
+- `--json` output matches the report schema.
+
+**E. Degraded mode** (API `TestClient`, Ollama mock unreachable):
+- Batch 1 + full Batch 2 ingest complete; HITS and every `blast-radius` response **equal** the online golden data (`expected/b2_*.json`).
+- The embed stage is reported `skipped`; exact and lexical search work; semantic returns 503 with a notice.
+- `audit-all` → all records `pending_ollama`.
+- Flip the mock online, then the poller tick (time patched) → `ready`, auto-resume, verdicts arrive in priority order, and the embedding backfill indexes the pending points.
+
+**F. Live** (`live` marker; skipped unless preflight passes):
+- `setup_env --warmup` exits 0.
+- One golden case produces a schema-valid `AuditVerdict`.
+- `prompt_eval_count ≤ num_ctx − num_predict`.
+- The measured time-to-first-token is under `generate_read_s`.
+- tokens/s is appended to the performance ledger (no threshold asserted).
