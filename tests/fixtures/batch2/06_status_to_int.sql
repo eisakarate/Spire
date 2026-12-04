@@ -1,0 +1,2 @@
+ALTER TABLE dbo.Orders ALTER COLUMN Status INT;
+GO

@@ -1,0 +1,2 @@
+ALTER TABLE dbo.Customers ALTER COLUMN CustomerCode INT NOT NULL;
+GO

@@ -75,6 +75,7 @@ src/spire/
   sql/
     batching.py                     # split_go_batches(), SqlSourceFile, SqlBatch(file, start_line, text, sha)
     identifiers.py                  # canonicalize_*; 2/3/4-part names; current-database tracking (USE)
+    lexer.py                        # token helpers (#/##/@ merging, multi-part names, batch header, USE) for flags + fallbacks
     catalog.py                      # pass 1: tables, columns, constraints, indexes, synonyms, object signatures
     symbols.py                      # Scoped Symbol Table: ProgramContext, QueryScope, Source kinds, resolver
     rewrite.py                      # pre-qualify AST rewrites: synonyms, TVF calls, locals, inserted/deleted
@@ -449,7 +450,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [ ] M1 · [ ] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [ ] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -462,6 +463,11 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-03 **M1 done.** `batching.py`, `identifiers.py`, `flags.py`, plus `lexer.py` (not in the original layout). `pytest`: 192 passed.
+  - Fixtures `tests/fixtures/batch1/01–06` and `batch2/00–06` were written verbatim from §8.1–8.2. `00_full_migration.sql` is a concatenation and must be kept in sync by hand.
+  - **Flags are token-based**, not AST-based: sqlglot turns TRY/CATCH, synonym and trigger bodies into `Command`, so the AST can't be trusted for them. All 8 flag sets match §8.1. Known false positive: a bare column spelled like a synonym sets `uses_synonyms` (pinned in a test). M2's AST resolver gives the precise `via_synonym` edges.
+  - `GO` inside nested block comments, strings, `[...]` and `"..."` doesn't split. `GO n` → `SqlBatch.repeat`. Comment-only batches are dropped. Files are decoded from UTF-8/UTF-16 (with or without BOM) or cp1252.
+  - When the current database is unknown, 3-part names are treated as local. `CREATE DATABASE` sets the current db only if no `USE` came first.
 - 2026-12-03 **M0 done.** `pytest`: 91 passed (live 1 passed). `python -m scripts.setup_env --warmup` → status ready, exit 0; ledger row in `data/perf_ledger.jsonl`:
   - `qwen3:8b` (digest 500a1f067a9f) load 9.04 s; ~1k-token structured probe: 1,054 prompt tokens at **124.6 tok/s** (warm cache), 180 tokens generated at **29.4 tok/s**; output validates against AuditVerdict.
   - `nomic-embed-text` 768 dims; both models 100 % GPU offload; 3.08 chars/token.
