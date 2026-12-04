@@ -9,10 +9,23 @@
 
 Check it by navigating to `http://localhost:11434.`
 
-Open Start → Edit environment variables for your account and add these two User variables so Ollama caches the model efficiently and caps context memory:
+## install models
 
-OLLAMA_KEEP_ALIVE = 15m (keeps the model warm in RAM during active editing sessions)
+use `Command Prompt` to avoid powershell issue.
 
-OLLAMA_CONTEXT_LENGTH = 8192 (prevents over-allocating KV cache RAM)
+`cmd /c "ollama pull nomic-embed-text && ollama pull qwen3:8b"`
 
-Right-click the Ollama icon in your Windows system tray → Quit Ollama, then relaunch Ollama from the Start menu so the new variables take effect.
+This will take a while because `qwen3:8b` is 5GB
+
+Verify the installation using PowerShell
+
+`Invoke-RestMethod -Uri "http://localhost:11434/api/tags" | Select-Object -ExpandProperty models | Select-Object name, size`
+
+Following should appear:
+
+```text
+name                          size
+----                          ----
+qwen3:8b                5225388164
+nomic-embed-text:latest  274302450
+```
