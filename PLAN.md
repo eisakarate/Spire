@@ -266,12 +266,15 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
 | `computes` | column → computed column | `lines` |
 | `schema_bound` | column / table → schemabound object | `columns` |
 | `resolves_to` | synonym → target | structural |
+| `references` | view / TVF → program using it as a source (object level) | `clauses`, `lines` |
 | `has_constraint`, `has_column`, `fires`, `fk`/`fk_rev` | as before | |
 
 The core read/write relation is bipartite (entity ↔ program). `invokes` and `exec_by` are typed program→program shortcuts, and ocols keep view/TVF/proc result chains bipartite.
 
 ### 4.3 HITS
 - Run on the **dependency view** (edges reversed to consumer → provider, except `writes`). `exec_by` is reversed to caller → callee, so orchestrating procs gain hub score.
+  - Column-level `has_constraint` is included reversed (a constraint depends on its columns).
+  - **Call closure:** a caller also depends on what its callees depend on, at weight 0.5 per call level (up to 4 levels).
 - Table authority adds its columns' authority.
 - Sparse power iteration to Δ<1e-8 (≤100 iterations), normalized to max=1.
 
@@ -451,7 +454,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -464,6 +467,19 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-04 **M4 done.** `graph/model.py`, `builder.py`, `ranking.py`, `projection.py`, `snapshot.py`; `tests/test_cascade_engine.py` groups A–B; generated golden `expected/hits_scores.json`. `pytest`: 359 passed.
+  - **Graph:** 118 nodes (7 tables, 37 columns, 20 constraints, 2 synonyms, 3 funcs, 2 views, 1 trigger, 10 procs, 36 ocols) and 329 edges. No build warnings and no unresolved refs. Node ids are exactly the catalog ids plus ocols.
+  - **`SpireGraph`** wraps `nx.MultiDiGraph` with edge key = kind. Re-adding an edge merges its attributes (sets unioned, weight = max), so there is one `reads` edge per (ref, program) carrying all lines and clauses. `add_edge` raises on an unknown node, which enforces the no-phantom rule.
+  - **New edge kind `references`** (view / TVF → consuming program). Object-level reads of views and TVFs would otherwise be program → program `reads`, breaking the bipartite entity ↔ program core. Table and `##temp` object-level reads stay `reads` with `object_level`.
+  - **`has_constraint` roles:** `table`, `key`, `include`, `ref` (FK parent column) and `expression` (columns named in a table-level CHECK). M5 blockers read these.
+  - **`exec_by`** has one edge per (callee, caller) with a `sites` list. `in_try_catch` is true only if *every* call site is inside TRY/CATCH.
+  - **HITS changes, needed to meet the §8.3-B ranking expectations:**
+    - With plain HITS, `usp_runnightlybatch` (it only EXECs other procs) had hub 0.036 < `usp_writeauditentry` 0.094, and the two TVFs out-ranked the scalar UDF.
+    - Fix 1, call closure: a caller also depends on what its callees depend on, weighted 0.5 per call level.
+    - Fix 2: reversed column-level `has_constraint` edges, since a constraint depends on its columns.
+    - Result: hub(runnightlybatch) 0.64 > writeaudit 0.13, and `fn_getcustomertierdiscount` is the top function. `test_call_closure_is_what_lifts_orchestrators` pins the reason.
+  - **Co-HITS** (`cohits_propagate`, `cohits`) is a scipy-sparse port of the prototype with no file I/O. It matches `src/prototype/co_hits.py` to 1e-12, including the per-iteration keyword expansion (regression lock).
+  - **Fixed in lineage:** a variable read in an IF condition had no line (sqlglot keeps no line on `Parameter` nodes). It now falls back to the statement line.
 - 2026-12-04 **M3 done.** `functions.py`, `procedures.py`, `local_relations.py`, `dynamic_sql.py`, `batch1_loader.py`; `lineage.py` extended. `pytest`: 327 passed. Fixture programs still resolve with zero warnings and zero unresolved refs.
   - **Plan count corrections:** 36 ocols, not 37 (only 2 output params exist), and 7 distinct `exec_by` pairs over 8 call sites, not 6 pairs / 7 bindings. §8.1 is updated.
   - **`batch1_loader.load_batch1(paths)`** → `Batch1Model{catalog, analyzer, programs, flags, expression_links, warnings}` with `exec_edges()` (`(callee, caller) → [CallSite]`) and `ocols()` (view / tvf / result_set / output_param). This is the input for the M4 graph builder.

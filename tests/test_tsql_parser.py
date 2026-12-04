@@ -934,13 +934,6 @@ GO
 
 
 @pytest.fixture(scope="session")
-def batch1_model(batch1_sources):
-    from spire.sql.batch1_loader import load_batch1
-
-    return load_batch1(batch1_sources)
-
-
-@pytest.fixture(scope="session")
 def m3_model(batch1_sources):
     from spire.sql.batch1_loader import load_batch1
 

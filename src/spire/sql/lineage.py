@@ -546,7 +546,7 @@ class _Resolver:
         v = self.ctx.variables.get("@" + node.name.lower())
         if v is None or not v.derives:
             return frozenset()
-        line = self.line(node)
+        line = self.line(node) or self.map_line(1)   # sqlglot keeps no line on Parameter nodes
         for r in v.derives:
             self.lin.reads.setdefault(r, Usage()).add(clause, line, {"variable"})
         return frozenset(v.derives)

@@ -47,3 +47,21 @@ def batch1_analyzer(batch1_catalog):
     an = Analyzer(batch1_catalog)
     an.analyze_all()
     return an
+
+
+@pytest.fixture(scope="session")
+def batch1_model(batch1_sources):
+    from spire.sql.batch1_loader import load_batch1
+
+    return load_batch1(batch1_sources)
+
+
+@pytest.fixture(scope="session")
+def batch1_graph(batch1_model):
+    """The Batch 1 graph, HITS-ranked (scores on node attrs)."""
+    from spire.graph.builder import build_graph
+    from spire.graph.ranking import rank_graph
+
+    sg = build_graph(batch1_model)
+    rank_graph(sg)
+    return sg

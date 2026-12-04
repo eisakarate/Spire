@@ -1,0 +1,418 @@
+{
+ "column:dbo.auditlog.changenote": {
+  "authority": 0.065555,
+  "hub": 0.15634
+ },
+ "column:dbo.auditlog.entityid": {
+  "authority": 0.065555,
+  "hub": 0.166992
+ },
+ "column:dbo.auditlog.entityname": {
+  "authority": 0.065555,
+  "hub": 0.0
+ },
+ "column:dbo.customers.createdat": {
+  "authority": 0.0016,
+  "hub": 0.0
+ },
+ "column:dbo.customers.customercode": {
+  "authority": 0.042475,
+  "hub": 0.0
+ },
+ "column:dbo.customers.customerid": {
+  "authority": 0.071418,
+  "hub": 0.0
+ },
+ "column:dbo.customers.email": {
+  "authority": 0.001823,
+  "hub": 0.0
+ },
+ "column:dbo.customers.fullname": {
+  "authority": 0.022553,
+  "hub": 0.0
+ },
+ "column:dbo.customers.loyaltytier": {
+  "authority": 0.004075,
+  "hub": 0.0
+ },
+ "column:dbo.orderarchive.customerid": {
+  "authority": 0.016261,
+  "hub": 0.136512
+ },
+ "column:dbo.orderarchive.netamount": {
+  "authority": 0.016261,
+  "hub": 0.006774
+ },
+ "column:dbo.orderarchive.orderdate": {
+  "authority": 0.016261,
+  "hub": 0.074012
+ },
+ "column:dbo.orderarchive.orderid": {
+  "authority": 0.016542,
+  "hub": 0.150258
+ },
+ "column:dbo.orderarchive.status": {
+  "authority": 0.016261,
+  "hub": 0.123233
+ },
+ "column:dbo.orderarchive.subtotal": {
+  "authority": 0.016261,
+  "hub": 0.063739
+ },
+ "column:dbo.orderitems.orderid": {
+  "authority": 0.020509,
+  "hub": 0.0
+ },
+ "column:dbo.orderitems.quantity": {
+  "authority": 0.017301,
+  "hub": 0.0
+ },
+ "column:dbo.orderitems.unitprice": {
+  "authority": 0.017007,
+  "hub": 0.0
+ },
+ "column:dbo.orders.customerid": {
+  "authority": 0.200006,
+  "hub": 0.0
+ },
+ "column:dbo.orders.netamount": {
+  "authority": 0.009925,
+  "hub": 0.216151
+ },
+ "column:dbo.orders.orderdate": {
+  "authority": 0.108436,
+  "hub": 0.0
+ },
+ "column:dbo.orders.orderid": {
+  "authority": 0.220145,
+  "hub": 0.0
+ },
+ "column:dbo.orders.status": {
+  "authority": 0.180551,
+  "hub": 0.0
+ },
+ "column:dbo.orders.subtotal": {
+  "authority": 0.093385,
+  "hub": 0.0
+ },
+ "column:dbo.ordersummary.currentstatus": {
+  "authority": 0.073493,
+  "hub": 0.123233
+ },
+ "column:dbo.ordersummary.customerid": {
+  "authority": 0.052829,
+  "hub": 0.136512
+ },
+ "column:dbo.ordersummary.orderid": {
+  "authority": 0.053151,
+  "hub": 0.150258
+ },
+ "column:dbo.ordersummary.statusrank": {
+  "authority": 0.073493,
+  "hub": 0.210524
+ },
+ "column:dbo.shipments.orderid": {
+  "authority": 0.057541,
+  "hub": 0.0
+ },
+ "column:dbo.shipments.shippedat": {
+  "authority": 0.053741,
+  "hub": 0.0
+ },
+ "constraint:dbo.ck_orderitems_qty": {
+  "authority": 0.0,
+  "hub": 0.011808
+ },
+ "constraint:dbo.ck_orders_discountcap": {
+  "authority": 0.0,
+  "hub": 0.152412
+ },
+ "constraint:dbo.df_customers_createdat": {
+  "authority": 0.0,
+  "hub": 0.001092
+ },
+ "constraint:dbo.df_customers_loyaltytier": {
+  "authority": 0.0,
+  "hub": 0.002781
+ },
+ "constraint:dbo.df_orders_orderdate": {
+  "authority": 0.0,
+  "hub": 0.074012
+ },
+ "constraint:dbo.df_orders_status": {
+  "authority": 0.0,
+  "hub": 0.123233
+ },
+ "constraint:dbo.df_orders_subtotal": {
+  "authority": 0.0,
+  "hub": 0.063739
+ },
+ "constraint:dbo.fk_orders_customers": {
+  "authority": 0.0,
+  "hub": 0.185257
+ },
+ "constraint:dbo.fk_shipments_orders": {
+  "authority": 0.0,
+  "hub": 0.189532
+ },
+ "constraint:dbo.orderitems.$auto_fk_orderid": {
+  "authority": 0.0,
+  "hub": 0.164256
+ },
+ "constraint:dbo.orders.ix_orders_customerid_orderdate": {
+  "authority": 0.0,
+  "hub": 0.333757
+ },
+ "constraint:dbo.pk_customers": {
+  "authority": 0.0,
+  "hub": 0.048746
+ },
+ "constraint:dbo.pk_orderarchive": {
+  "authority": 0.0,
+  "hub": 0.01129
+ },
+ "constraint:dbo.pk_orders": {
+  "authority": 0.0,
+  "hub": 0.150258
+ },
+ "constraint:dbo.pk_ordersummary": {
+  "authority": 0.0,
+  "hub": 0.036278
+ },
+ "func:dbo.fn_buildordersummary": {
+  "authority": 0.020366,
+  "hub": 0.660652
+ },
+ "func:dbo.fn_getactiveordersbycustomer": {
+  "authority": 0.020366,
+  "hub": 0.798154
+ },
+ "func:dbo.fn_getcustomertierdiscount": {
+  "authority": 0.023295,
+  "hub": 0.096178
+ },
+ "ocol:dbo.fn_buildordersummary.customerid": {
+  "authority": 0.024518,
+  "hub": 0.136512
+ },
+ "ocol:dbo.fn_buildordersummary.grosstotal": {
+  "authority": 0.0,
+  "hub": 0.023416
+ },
+ "ocol:dbo.fn_buildordersummary.laststatus": {
+  "authority": 0.024253,
+  "hub": 0.123233
+ },
+ "ocol:dbo.fn_buildordersummary.ordercount": {
+  "authority": 0.024253,
+  "hub": 0.150258
+ },
+ "ocol:dbo.fn_getactiveordersbycustomer.orderdate": {
+  "authority": 0.020366,
+  "hub": 0.074012
+ },
+ "ocol:dbo.fn_getactiveordersbycustomer.orderid": {
+  "authority": 0.020366,
+  "hub": 0.150258
+ },
+ "ocol:dbo.fn_getactiveordersbycustomer.ordertotal": {
+  "authority": 0.020366,
+  "hub": 0.063739
+ },
+ "ocol:dbo.fn_getactiveordersbycustomer.status": {
+  "authority": 0.0,
+  "hub": 0.123233
+ },
+ "ocol:dbo.usp_getcustomerstatusreport.rs1.currentstatus": {
+  "authority": 0.0,
+  "hub": 0.050162
+ },
+ "ocol:dbo.usp_getcustomerstatusreport.rs1.fullname": {
+  "authority": 0.0,
+  "hub": 0.015394
+ },
+ "ocol:dbo.usp_getcustomerstatusreport.rs1.lastshippedat": {
+  "authority": 0.0,
+  "hub": 0.036681
+ },
+ "ocol:dbo.usp_getcustomerstatusreport.rs1.statusrank": {
+  "authority": 0.0,
+  "hub": 0.050162
+ },
+ "ocol:dbo.usp_getordersbystatus.rs1.customerid": {
+  "authority": 0.0,
+  "hub": 0.136512
+ },
+ "ocol:dbo.usp_getordersbystatus.rs1.orderid": {
+  "authority": 0.032833,
+  "hub": 0.150258
+ },
+ "ocol:dbo.usp_getordersbystatus.rs1.status": {
+  "authority": 0.0,
+  "hub": 0.123233
+ },
+ "ocol:dbo.usp_getordersbystatus.rs1.subtotal": {
+  "authority": 0.0,
+  "hub": 0.063739
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.createdat": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.customercode": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.customerid": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.email": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.fullname": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_listcustomerdirectory.rs1.loyaltytier": {
+  "authority": 0.0,
+  "hub": 0.003581
+ },
+ "ocol:dbo.usp_processorderbatch.@laststatus": {
+  "authority": 0.015943,
+  "hub": 0.123233
+ },
+ "ocol:dbo.usp_processorderbatch.@processedcount": {
+  "authority": 0.015943,
+  "hub": 0.0
+ },
+ "ocol:dbo.vw_customerdirectory.createdat": {
+  "authority": 0.005247,
+  "hub": 0.001092
+ },
+ "ocol:dbo.vw_customerdirectory.customercode": {
+  "authority": 0.005247,
+  "hub": 0.028991
+ },
+ "ocol:dbo.vw_customerdirectory.customerid": {
+  "authority": 0.005247,
+  "hub": 0.048746
+ },
+ "ocol:dbo.vw_customerdirectory.email": {
+  "authority": 0.005247,
+  "hub": 0.001244
+ },
+ "ocol:dbo.vw_customerdirectory.fullname": {
+  "authority": 0.005247,
+  "hub": 0.015394
+ },
+ "ocol:dbo.vw_customerdirectory.loyaltytier": {
+  "authority": 0.005247,
+  "hub": 0.002781
+ },
+ "ocol:dbo.vw_orderfinancials.customerid": {
+  "authority": 0.0,
+  "hub": 0.136512
+ },
+ "ocol:dbo.vw_orderfinancials.discountrate": {
+  "authority": 0.020366,
+  "hub": 0.136512
+ },
+ "ocol:dbo.vw_orderfinancials.nettotal": {
+  "authority": 0.0,
+  "hub": 0.200251
+ },
+ "ocol:dbo.vw_orderfinancials.orderdate": {
+  "authority": 0.0,
+  "hub": 0.074012
+ },
+ "ocol:dbo.vw_orderfinancials.orderid": {
+  "authority": 0.020366,
+  "hub": 0.150258
+ },
+ "ocol:dbo.vw_orderfinancials.subtotal": {
+  "authority": 0.0,
+  "hub": 0.063739
+ },
+ "proc:dbo.usp_archiveclosedorders": {
+  "authority": 0.0,
+  "hub": 0.654057
+ },
+ "proc:dbo.usp_getcustomerstatusreport": {
+  "authority": 0.0,
+  "hub": 0.804308
+ },
+ "proc:dbo.usp_getordersbystatus": {
+  "authority": 0.024862,
+  "hub": 0.601754
+ },
+ "proc:dbo.usp_listcustomerdirectory": {
+  "authority": 0.016261,
+  "hub": 0.018761
+ },
+ "proc:dbo.usp_processorderbatch": {
+  "authority": 0.015943,
+  "hub": 1.0
+ },
+ "proc:dbo.usp_refreshstatusranking": {
+  "authority": 0.015943,
+  "hub": 0.780969
+ },
+ "proc:dbo.usp_runnightlybatch": {
+  "authority": 0.0,
+  "hub": 0.64125
+ },
+ "proc:dbo.usp_runnightlyorderetl": {
+  "authority": 0.0,
+  "hub": 0.819167
+ },
+ "proc:dbo.usp_searchcustomers": {
+  "authority": 0.0,
+  "hub": 0.03301
+ },
+ "proc:dbo.usp_writeauditentry": {
+  "authority": 0.057065,
+  "hub": 0.134231
+ },
+ "table:dbo.auditlog": {
+  "authority": 0.196664,
+  "hub": 0.0
+ },
+ "table:dbo.customers": {
+  "authority": 0.209362,
+  "hub": 0.0
+ },
+ "table:dbo.orderarchive": {
+  "authority": 0.097846,
+  "hub": 0.0
+ },
+ "table:dbo.orderitems": {
+  "authority": 0.071241,
+  "hub": 0.0
+ },
+ "table:dbo.orders": {
+  "authority": 1.0,
+  "hub": 0.0
+ },
+ "table:dbo.ordersummary": {
+  "authority": 0.300349,
+  "hub": 0.0
+ },
+ "table:dbo.shipments": {
+  "authority": 0.164112,
+  "hub": 0.0
+ },
+ "trigger:dbo.trg_orders_statusaudit": {
+  "authority": 0.0,
+  "hub": 0.535734
+ },
+ "view:dbo.vw_customerdirectory": {
+  "authority": 0.008597,
+  "hub": 0.103599
+ },
+ "view:dbo.vw_orderfinancials": {
+  "authority": 0.020366,
+  "hub": 0.568433
+ }
+}
