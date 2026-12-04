@@ -28,9 +28,20 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ErrorLevel
 
+from spire.sql import local_relations as lr
 from spire.sql.catalog import Catalog, ProgramInfo, Resolution, TableInfo, type_of
+from spire.sql.dynamic_sql import (
+    DynamicSql,
+    assemble,
+    is_placeholder,
+    literal_mentions,
+    parse_param_declarations,
+    string_fragments,
+)
+from spire.sql.functions import ArgBinding, UdfCall, udf_callee
 from spire.sql.identifiers import ObjectName, column_id, from_parts, local_relation_key, ocol_id
 from spire.sql.lexer import try_lex
+from spire.sql.procedures import CallSite, bind_call, exec_string_inner, split_insert_exec
 from spire.sql.rewrite import OutputInto, extract_update_checks, normalize_statement
 from spire.sql.segments import Segment, segment
 from spire.sql.symbols import (
@@ -43,10 +54,12 @@ from spire.sql.symbols import (
     QueryScope,
     ResolvedRef,
     Source,
+    VarSymbol,
 )
 
 _QUERY_TYPES = (exp.Select, exp.Union, exp.Except, exp.Intersect)
 _INLINE_PROGRAM = ObjectName("__inline__")
+_BARE_EXPRESSIONS = (exp.Column, exp.Alias, exp.Identifier, exp.Literal, exp.Anonymous, exp.Paren)
 
 
 # ============================================================================================================
@@ -94,6 +107,9 @@ class StatementLineage:
     in_try: bool = False
     in_catch: bool = False
     parsed: bool = True
+    calls: list[CallSite] = field(default_factory=list)
+    invokes: list[UdfCall] = field(default_factory=list)
+    dynamic: list[DynamicSql] = field(default_factory=list)
 
     def write(self, target: str, op: str, line: int | None, derives: set[str] | frozenset[str] = frozenset(),
               *, positional: bool = False, via: frozenset[str] = frozenset()) -> None:
@@ -114,6 +130,33 @@ class ProgramLineage:
     locals: dict[str, LocalRelation] = field(default_factory=dict)
     output_columns: list[ProjectedColumn] | None = None
     warnings: list[str] = field(default_factory=list)
+    variables: dict[str, VarSymbol] = field(default_factory=dict)
+    output_params: list[ProjectedColumn] = field(default_factory=list)   # ocol:<proc>.@<param>
+    return_refs: set[str] = field(default_factory=set)                   # scalar UDF return value
+    missing_locals: set[str] = field(default_factory=set)
+    inherited: set[str] = field(default_factory=set)                     # #temps resolved through callers
+
+    @property
+    def calls(self) -> list[CallSite]:
+        return [c for s in self.statements for c in s.calls]
+
+    @property
+    def invokes(self) -> list[UdfCall]:
+        return [c for s in self.statements for c in s.invokes]
+
+    @property
+    def dynamic(self) -> list[DynamicSql]:
+        return [d for s in self.statements for d in s.dynamic]
+
+    def result_set_columns(self) -> list[tuple[str, list[ProjectedColumn]]]:
+        """``[('rs1', cols), …]`` — static result sets of a proc, in order."""
+        if self.kind != "proc":
+            return []
+        return [(f"rs{i}", rs) for i, rs in enumerate(self.result_sets(), 1)]
+
+    @property
+    def rs_wildcard(self) -> bool:
+        return any(c.wildcard for _, rs in self.result_set_columns() for c in rs)
 
     @property
     def refs(self) -> list[ResolvedRef]:
@@ -160,7 +203,7 @@ class ProgramLineage:
 
     def result_sets(self) -> list[list[ProjectedColumn]]:
         return [s.result_set for s in self.statements
-                if s.kind == "SELECT" and s.result_set is not None and not s.assigns_variables]
+                if s.kind in ("SELECT", "WITH") and s.result_set is not None and not s.assigns_variables]
 
 
 # ============================================================================================================
@@ -222,6 +265,7 @@ class _Resolver:
                  map_line: Callable[[int | None], int | None]) -> None:
         self.an, self.cat, self.ctx, self.lin, self.map_line = an, an.cat, ctx, lin, map_line
         self.where_clause = "where"   # "condition" for IF / WHILE conditions
+        self.seg_text = ""            # normalized text of the statement being resolved
         self.last_binding: ColumnBinding | None = None   # binding of the most recently bound column
 
     # --- bookkeeping ------------------------------------------------------------------------------------
@@ -273,18 +317,33 @@ class _Resolver:
         if res.kind == "external":
             self.unresolved(res.name.full)
             return Source("external", alias, None, None, res.name, explicit, via, res.via_synonym, label=res.name.full)
+        if self.ctx.dynamic and is_placeholder(res.name.name):   # FROM <placeholder> in dynamic SQL
+            self.lin.object_reads.setdefault("dynamic:unresolved", Usage()).add("from", None, {"dynamic"})
+            return Source("unknown", alias, None, None, res.name, explicit, frozenset({"dynamic"}), label=label)
         self.unresolved(res.name.full if res.name.database else res.name.canonical)
         self.warn(f"unknown object {label}")
         return Source("unknown", alias, None, None, res.name, explicit, via, label=label)
 
     def _local_source(self, name: str, alias: str, explicit: bool) -> Source:
+        if name.startswith("##"):
+            g = self.an.globals.get(name)
+            if g is None:
+                self.ctx.missing_locals.add(name)
+                self.unresolved(name)
+                return Source("global_temp", alias, None, label=name, explicit_alias=explicit)
+            return Source("global_temp", alias, g.binding_columns(), g.id, None, explicit,
+                          frozenset({"global_temp"}), label=name)
         rel = self.ctx.locals.get(name)
+        via = frozenset({"local"})
+        if rel is None and name in self.ctx.inherited:
+            rel, via = self.ctx.inherited[name], frozenset({"local", "inherited"})
         if rel is None:
+            self.ctx.missing_locals.add(name)
             self.unresolved(name)
-            self.warn(f"local relation {name} used before it is created (inherited temp tables: M3)")
-            return Source("local", alias, None, label=name, explicit_alias=explicit, via=frozenset({"local"}))
-        return Source("local", alias, rel.binding_columns(), None, None, explicit, frozenset({"local"}),
-                      local_key=rel.key, label=name)
+            if not name.startswith("#"):
+                self.warn(f"table variable {name} used before it is declared")
+            return Source("local", alias, None, label=name, explicit_alias=explicit, via=via)
+        return Source("local", alias, rel.binding_columns(), None, None, explicit, via, local_key=rel.key, label=name)
 
     def _pseudo_source(self, which: str, target: ObjectName, alias: str, explicit: bool) -> Source:
         t = self.cat.table(target)
@@ -296,6 +355,10 @@ class _Resolver:
 
     def table_source(self, t: exp.Table, scope: QueryScope, *, pseudo_target: ObjectName | None = None) -> Source:
         explicit = t.alias != ""
+        if not t.name and not isinstance(t.this, (exp.Anonymous, exp.Parameter)):
+            self.lin.parsed = False   # e.g. truncated "SELECT x FROM" (IGNORE mode yields an empty Table)
+            self.warn("incomplete table reference")
+            return Source("unknown", (t.alias or "?").lower(), None, explicit_alias=explicit, label="?")
         kind, name = _table_name(t)
         if kind == "local":
             return self._local_source(name, (t.alias or name).lower(), explicit)  # type: ignore[arg-type]
@@ -414,6 +477,13 @@ class _Resolver:
              select_aliases: dict[str, ProjectedColumn] | None = None) -> frozenset[str]:
         name = col.name.lower()
         qual = col.table.lower() if col.table else None
+        if self.ctx.dynamic and is_placeholder(name):
+            # a column chosen at run time: every source in scope may be read (table-level, dynamic_unresolved)
+            for src in scope.sources.values():
+                if src.object_id:
+                    self.lin.object_reads.setdefault(src.object_id, Usage()).add(
+                        clause, self.line(col), src.via | {"dynamic", "dynamic_unresolved"})
+            return frozenset()
         if qual:
             db = col.db.lower() if col.db else None
             src = self._find_qualified(scope, qual, db)
@@ -468,6 +538,31 @@ class _Resolver:
         self.record(col, qual, b.refs, src.via, clause)
         return b.refs
 
+    # --- variables --------------------------------------------------------------------------------------
+    def read_variable(self, node: exp.Parameter, clause: str) -> frozenset[str]:
+        """A use of ``@v``: its value derives from the variable's refs (read with via 'variable')."""
+        if isinstance(node.this, exp.Parameter):   # @@ROWCOUNT etc. — system functions
+            return frozenset()
+        v = self.ctx.variables.get("@" + node.name.lower())
+        if v is None or not v.derives:
+            return frozenset()
+        line = self.line(node)
+        for r in v.derives:
+            self.lin.reads.setdefault(r, Usage()).add(clause, line, {"variable"})
+        return frozenset(v.derives)
+
+    def assign_variable(self, name: str, value: exp.Expression | None, scope: QueryScope, clause: str,
+                        line: int | None) -> None:
+        compound = isinstance(value, exp.EQ) and value.this is None   # sqlglot's shape for `SET @v += x`
+        if compound:
+            value = value.expression
+        derives = self.expr(value, scope, clause)
+        frags = string_fragments(value, self.ctx.variables) if value is not None else None
+        if frags is not None and all(f is None for f in frags) and not isinstance(value, (exp.Add, exp.DPipe)):
+            frags = None   # not a string expression at all
+        self.lin.assigns_variables = True
+        lr.assign(self.ctx, name, derives, frags, compound=compound, line=line)
+
     # --- expressions ------------------------------------------------------------------------------------
     def expr(self, node: exp.Expression | None, scope: QueryScope, clause: str,
              select_aliases: dict[str, ProjectedColumn] | None = None) -> set[str]:
@@ -491,6 +586,33 @@ class _Resolver:
                 if value:
                     out.update(refs)
                 return
+            if isinstance(n, exp.Parameter):
+                refs = self.read_variable(n, clause)
+                if value:
+                    out.update(refs)
+                return
+            if isinstance(n, exp.Dot):
+                hit = udf_callee(n, self.cat)
+                if hit is not None:
+                    func, fn = hit
+                    args = []
+                    for i, a in enumerate(fn.expressions):
+                        before = len(self.lin.refs)
+                        sub = self.expr(a, scope, clause, select_aliases)
+                        if value:
+                            out.update(sub)
+                        p = func.params[i] if i < len(func.params) else None
+                        kind = ("variable" if isinstance(a, exp.Parameter) else "column" if isinstance(a, exp.Column)
+                                else "literal" if not sub and len(self.lin.refs) == before else "expression")
+                        arg_type = self.last_binding.data_type if kind == "column" and self.last_binding else None
+                        if kind == "variable":
+                            v = self.ctx.variables.get("@" + a.name.lower())
+                            arg_type = v.data_type if v else None
+                        args.append(ArgBinding(p.name if p else None, kind, a.sql(dialect="tsql"),
+                                               derives=set(sub), arg_type=arg_type,
+                                               param_type=p.data_type if p else None))
+                    self.lin.invokes.append(UdfCall(func.id, clause, self.line(n), args))
+                    return
             child_value = value and not isinstance(n, (exp.Exists, exp.In))   # predicates: no value flow
             for child in n.iter_expressions():
                 visit(child, child_value)
@@ -581,8 +703,7 @@ class _Resolver:
                     expand(src, e)
                 continue
             if isinstance(e, exp.EQ) and isinstance(e.this, exp.Parameter):   # SELECT @v = expr
-                self.lin.assigns_variables = True
-                self.expr(e.expression, scope, "select")
+                self.assign_variable("@" + e.this.name.lower(), e.expression, scope, "select", self.line(e))
                 continue
             if isinstance(e, exp.Alias):
                 name, inner = e.alias.lower(), e.this
@@ -608,7 +729,15 @@ class _Resolver:
 
     # --- locals -----------------------------------------------------------------------------------------
     def register_local(self, name: str, kind: str, cols: list[tuple[str, str | None, set[str]]],
-                       line: int | None) -> LocalRelation:
+                       line: int | None) -> LocalRelation | None:
+        if name.startswith("##"):   # shared entity temp:##name; the first creating statement defines it
+            g = self.an.globals.define(name, [(c, t) for c, t, _ in cols], self.ctx.program.canonical)
+            self.lin.write(g.id, "create", line, via=frozenset({"global_temp"}))
+            for c, _, d in cols:
+                if c in g.columns:
+                    self.lin.write(g.column_id(c), "insert" if d else "create", line, d,
+                                   via=frozenset({"global_temp"}))
+            return None
         rel = LocalRelation(local_relation_key(self.ctx.program, name), name, kind, line=line)
         for i, (c, t, d) in enumerate(cols, 1):
             rel.columns[c] = LocalColumn(c, i, t, set(d))
@@ -654,9 +783,17 @@ class _Resolver:
                 self.warn(f"write to unknown column {src.label}.{col}")
                 self.unresolved(f"{src.label}.{col}")
         elif src.kind == "local" and src.local_key is not None:
-            rel = next((r for r in self.ctx.locals.values() if r.key == src.local_key), None)
+            rels = [*self.ctx.locals.values(), *self.ctx.inherited.values()]
+            rel = next((r for r in rels if r.key == src.local_key), None)
             if rel is not None:
                 self.write_local(rel, col, derives)
+        elif src.kind == "global_temp" and src.columns is not None:
+            if col in src.columns:
+                cid = next(iter(src.columns[col].refs))
+                self.lin.write(cid, op, line, derives, positional=positional, via=src.via)
+                written = frozenset({cid})
+            else:
+                self.warn(f"column {col!r} not in {src.label}")
         elif src.kind == "cte" and src.columns is not None:      # updatable CTE: write through
             b = src.columns.get(col)
             targets = [r for r in (b.refs if b else ()) if r.startswith("column:")]
@@ -673,7 +810,7 @@ class _Resolver:
             self.record(ref_node, ref_node.table.lower() or None, written, src.via, "set_target", read=False)
 
     def _write_table(self, src: Source, op: str, line: int | None) -> None:
-        if src.kind == "table" and src.object_id:
+        if src.kind in ("table", "global_temp") and src.object_id:
             self.lin.write(src.object_id, op, line, via=src.via)
 
     def _positional_targets(self, src: Source, explicit: list[str]) -> list[str]:
@@ -682,7 +819,7 @@ class _Resolver:
         if src.kind == "table" and src.name is not None:
             t = self.cat.table(src.name)
             return [c.name for c in t.insertable_columns()] if t else []
-        if src.kind == "local" and src.columns is not None:
+        if src.kind in ("local", "global_temp") and src.columns is not None:
             return list(src.columns)
         return []
 
@@ -737,14 +874,15 @@ class _Resolver:
             for t in st.expressions:
                 src = self.table_source(t, QueryScope())
                 self._write_table(src, "truncate", self.line(t))
-        elif isinstance(st, (exp.Drop, exp.Command, exp.Execute, exp.ExecuteSql)):
-            pass   # DROP #t; EXEC (M3); commands
+        elif isinstance(st, (exp.Execute, exp.ExecuteSql)):
+            self.exec_statement(st)
+        elif isinstance(st, (exp.Drop, exp.Command)):
+            pass   # DROP #t; commands
         elif isinstance(st, exp.Set):
             for item in st.expressions:   # only SET @v = expr carries lineage; SET NOCOUNT ON etc. don't
                 e = item.this if isinstance(item, exp.SetItem) else item
                 if isinstance(e, exp.EQ) and isinstance(e.this, exp.Parameter):
-                    self.lin.assigns_variables = True
-                    self.expr(e.expression, QueryScope(), "set")
+                    self.assign_variable("@" + e.this.name.lower(), e.expression, QueryScope(), "set", self.line(e))
         else:
             self.expr(st, QueryScope(), "other")   # SET @v = (SELECT …) etc.: capture reads
 
@@ -782,8 +920,8 @@ class _Resolver:
         dest = self.table_source(target_node, scope)
         line = self.line(target_node)
         src = st.expression
-        if src is None:   # INSERT … EXEC (sqlglot gap) — mapped in M3
-            self._write_table(dest, "insert_exec", line)
+        if src is None:   # INSERT … EXEC (sqlglot drops the EXEC part): recover it from tokens
+            self.insert_exec(dest, explicit, line)
             return
         if isinstance(src, exp.Values):
             rows = [r for r in src.expressions if isinstance(r, exp.Tuple)]
@@ -815,8 +953,7 @@ class _Resolver:
                 derives = self.expr(item.expression, scope, "set")
                 self._write_to(target, item.this.name, derives, "update", self.line(item.this), item.this)
             elif isinstance(item, exp.EQ) and isinstance(item.this, exp.Parameter):
-                self.lin.assigns_variables = True
-                self.expr(item.expression, scope, "set")
+                self.assign_variable("@" + item.this.name.lower(), item.expression, scope, "set", self.line(item))
             else:
                 self.expr(item, scope, "set")
         self.output_clause(st.args.get("returning"), target, into, scope)
@@ -886,9 +1023,155 @@ class _Resolver:
                     cols = [(c.name.lower(), type_of(c.args.get("kind")), set())
                             for c in kind.expressions if isinstance(c, exp.ColumnDef)]
                     self.register_local("@" + n.name.lower(), "table_var", cols, self.line(item))
-            elif isinstance(item.args.get("default"), exp.Expression):   # sqlglot stores False when absent
-                self.expr(item.args["default"], QueryScope(), "declare")
+            else:
+                dtype = type_of(kind) if isinstance(kind, exp.DataType) else None
+                for n in names:
+                    lr.declare(self.ctx, "@" + n.name.lower(), dtype, self.line(item))
+                    default = item.args.get("default")
+                    if isinstance(default, exp.Expression):   # sqlglot stores False when absent
+                        self.assign_variable("@" + n.name.lower(), default, QueryScope(), "declare", self.line(item))
 
+
+    # --- EXEC / INSERT … EXEC / dynamic SQL (§3.4, §3.5) -----------------------------------------------
+    def insert_exec(self, dest: Source, explicit: list[str], line: int | None) -> None:
+        ie = split_insert_exec(self.seg_text)
+        node = None
+        if ie is not None:
+            parsed = [s for s in sqlglot.parse(ie.exec_text, read="tsql", error_level=ErrorLevel.IGNORE) if s]
+            node = parsed[0] if parsed else None
+        if not isinstance(node, (exp.Execute, exp.ExecuteSql)):
+            self.warn("unparsed INSERT … EXEC")
+            self._write_table(dest, "insert_exec", line)
+            return
+        target_label = dest.object_id or dest.label or dest.alias
+        site = self.exec_statement(node, insert_target=target_label, exec_text=ie.exec_text)
+        cols = self._positional_targets(dest, explicit)
+        rs_cols: list[ProjectedColumn] | None = None
+        if site is not None and site.callee_id and site.callee_id.startswith("proc:"):
+            callee = self.cat.program(site.callee_id.split(":", 1)[1])
+            pl = self.an.program(callee) if callee else None
+            sets = pl.result_set_columns() if pl else []
+            if pl is None:
+                self.warn(f"result sets of {site.callee_id} unavailable (call cycle)")
+            elif not sets:
+                self.warn(f"INSERT … EXEC: {site.callee_id} has no static result set")
+            else:
+                if len(sets) > 1:
+                    self.warn(f"INSERT … EXEC: {site.callee_id} returns {len(sets)} result sets; using rs1")
+                rs_name, rs_cols = sets[0]
+                values = [{ocol_id(callee.name, rs_name, c.name)} for c in rs_cols]
+                if len(values) != len(cols):
+                    self.warn(f"insert_exec_count_mismatch: {site.callee_id}.{rs_name} has {len(values)} "
+                              f"column(s), {target_label} expects {len(cols)}")
+                self._write_rows_quiet(dest, cols, values, "insert_exec", line)
+        if rs_cols is None:
+            self._write_table(dest, "insert_exec", line)
+
+    def _write_rows_quiet(self, src: Source, cols: list[str], values: list[set[str]], op: str,
+                          line: int | None) -> None:
+        for c, d in zip(cols, values):
+            self._write_to(src, c, d, op, line, positional=True)
+
+    def exec_statement(self, node: exp.Expression, *, insert_target: str | None = None,
+                       exec_text: str | None = None) -> CallSite | None:
+        line = self.line(node) or self.map_line(1)
+        if isinstance(node, exp.ExecuteSql):
+            self.sp_executesql(node, line)
+            return None
+        if isinstance(node.this, exp.Subquery):   # EXEC ('…' + @x)
+            self.exec_string(exec_text or self.seg_text, line)
+            return None
+        site = bind_call(node, self.cat, self.ctx.variables, caller=self.an.program_id(self.ctx.program),
+                         line=line, in_try=self.lin.in_try, in_catch=self.lin.in_catch, insert_target=insert_target)
+        if site.dynamic:
+            self.lin.dynamic.append(DynamicSql(line, "exec_variable_proc"))
+        elif site.callee_id is None and not site.system and not site.external:
+            self.unresolved(site.callee)
+            self.warn(f"EXEC of unknown procedure {site.callee}")
+        elif site.external:
+            self.unresolved(site.callee)
+        for a in site.args:
+            for r in a.derives:
+                self.lin.reads.setdefault(r, Usage()).add("exec_arg", line, {"variable"})
+        callee = self.cat.program(site.callee_id.split(":", 1)[1]) if site.callee_id else None
+        for param, var in site.output_bindings.items():
+            p = next((x for x in callee.params if x.name == param), None) if callee else None
+            derives = {ocol_id(callee.name, param)} if p is not None and p.direction == "out" else set()
+            lr.assign(self.ctx, var, derives, None, compound=False, line=line)
+        if site.return_var:
+            lr.assign(self.ctx, site.return_var, set(), None, compound=False, line=line)
+        self.lin.calls.append(site)
+        return site
+
+    def sp_executesql(self, node: exp.ExecuteSql, line: int | None) -> None:
+        args = list(node.expressions)
+        if not args:
+            return
+        frags = string_fragments(args[0], self.ctx.variables) or [None]
+        decl = {}
+        if len(args) > 1 and isinstance(args[1], (exp.National, exp.Literal)) and args[1].is_string:
+            decl = parse_param_declarations(args[1].this)
+        dyn_vars: dict[str, VarSymbol] = {}
+        positional = iter(decl)
+        for a in args[2:]:
+            out = isinstance(a, exp.Alias) and a.alias.upper() in ("OUTPUT", "OUT")
+            if out:
+                a = a.this
+            if isinstance(a, exp.EQ) and isinstance(a.this, exp.Parameter):
+                pname, value = "@" + a.this.name.lower(), a.expression
+            else:
+                pname, value = next(positional, None), a
+            if pname is None:
+                continue
+            derives = self.expr(value, QueryScope(), "exec_arg")
+            dyn_vars[pname] = VarSymbol(pname, decl.get(pname), "in", set(derives))
+        self.resolve_dynamic(frags, "sp_executesql", line, dyn_vars)
+
+    def exec_string(self, text: str, line: int | None) -> None:
+        inner = exec_string_inner(text)
+        frags: list = [None]
+        if inner is not None:
+            try:
+                sel = sqlglot.parse_one("SELECT " + inner, read="tsql", error_level=ErrorLevel.IGNORE)
+                frags = string_fragments(sel.expressions[0], self.ctx.variables) or [None]
+            except Exception:   # noqa: BLE001
+                pass
+        self.resolve_dynamic(frags, "exec_string", line, dict(self.ctx.variables))
+
+    def resolve_dynamic(self, frags: list, kind: str, line: int | None, variables: dict[str, VarSymbol]) -> None:
+        text, n = assemble(frags)
+        d = DynamicSql(line, kind, text if any(f is not None for f in frags) else None, n)
+        self.lin.dynamic.append(d)
+        if d.text is None:
+            return
+        sub = ProgramContext(program=self.ctx.program, locals=self.ctx.locals, trigger_parent=self.ctx.trigger_parent,
+                             variables=variables, inherited=self.ctx.inherited, dynamic=True)
+        stmts = self.an.analyze_text(d.text, sub, lambda _n: line)
+        d.parsed = bool(stmts) and all(s.parsed for s in stmts)
+        dyn = frozenset({"dynamic"})
+        for s in stmts:
+            for ref, u in s.reads.items():
+                tgt = self.lin.reads.setdefault(ref, Usage())
+                for clause in u.clauses or {"dynamic"}:
+                    tgt.add(clause, line, u.via | dyn)
+            for ref, u in s.object_reads.items():
+                tgt = self.lin.object_reads.setdefault(ref, Usage())
+                tgt.clauses |= u.clauses
+                tgt.lines |= {line} if line else set()
+                tgt.via |= u.via | dyn
+            for ref, w in s.writes.items():
+                self.lin.write(ref, next(iter(w.ops)), line, w.derives, positional=w.positional, via=w.via | dyn)
+            self.lin.refs += [ResolvedRef(line, r.text, r.alias, r.column, r.binds_to, r.via | dyn, r.clause)
+                              for r in s.refs]
+            self.lin.calls += s.calls
+            self.lin.invokes += s.invokes
+            self.lin.dynamic += s.dynamic
+            d.unresolved_objects += [u for u in s.unresolved if u not in d.unresolved_objects]
+        if not d.parsed:
+            d.literal_mentions = literal_mentions(d.text, self.cat)
+            for ref in d.literal_mentions:
+                bucket = self.lin.object_reads if ref.startswith("table:") else self.lin.reads
+                bucket.setdefault(ref, Usage()).add("literal_mention", line, {"dynamic", "literal"})
 
 # ============================================================================================================
 # analyzer
@@ -896,12 +1179,19 @@ class _Resolver:
 
 
 class Analyzer:
-    """Pass 2 over a catalog. ``analyze_all()`` or ``program(name)``; inline SQL via ``analyze_sql()``."""
+    """Pass 2 over a catalog. ``analyze_all()`` or ``program(name)``; inline SQL via ``analyze_sql()``.
+
+    ``analyze_all`` runs twice when needed: pass A collects which callers create ``#temp`` relations and
+    ``EXEC`` callees that use them without creating them (inherited temps), and which ``##global`` temps get
+    defined; pass B re-resolves with that knowledge.
+    """
 
     def __init__(self, catalog: Catalog) -> None:
         self.cat = catalog
         self._done: dict[str, ProgramLineage] = {}
         self._active: set[str] = set()
+        self.globals = lr.GlobalTempRegistry()
+        self._inherit: dict[str, dict[str, LocalRelation]] = {}   # callee canonical -> {#name: relation}
 
     def ref_type(self, ref: str) -> str | None:
         if ref.startswith("column:"):
@@ -911,10 +1201,55 @@ class Analyzer:
             return c.data_type if c else None
         return None
 
+    def program_id(self, name: ObjectName) -> str:
+        p = self.cat.program(name)
+        return p.id if p is not None else "<inline>"
+
+    # --- whole catalog ----------------------------------------------------------------------------------
     def analyze_all(self) -> dict[str, ProgramLineage]:
-        for key in sorted(self.cat.programs):
-            self.program(self.cat.programs[key])
+        for _ in range(3):   # pass A, then re-runs while inherited / global temps keep appearing
+            for key in sorted(self.cat.programs):
+                self.program(self.cat.programs[key])
+            if not self._link():
+                break
+            self._done.clear()
         return {self._done[k].program_id: self._done[k] for k in sorted(self._done)}
+
+    def _link(self) -> bool:
+        """Propagate callers' ``#temp`` relations into callees; True if anything new was learned."""
+        changed = False
+        for key, pl in self._done.items():
+            for site in pl.calls:
+                if not site.callee_id or not site.callee_id.startswith("proc:"):
+                    continue
+                callee_key = site.callee_id.split(":", 1)[1]
+                callee = self._done.get(callee_key)
+                if callee is None:
+                    continue
+                wanted = {n for n in callee.missing_locals if n.startswith("#") and not n.startswith("##")}
+                inh = self._inherit.setdefault(callee_key, {})
+                callee_name = self.cat.programs[callee_key].name
+                for n in sorted(wanted):
+                    src = pl.locals.get(n) or self._inherit.get(key, {}).get(n)
+                    if src is None:
+                        continue
+                    rel = inh.get(n)
+                    if rel is None:
+                        rel = LocalRelation(local_relation_key(callee_name, n), n, "temp", line=src.line)
+                        inh[n] = rel
+                        changed = True
+                    for c in src.columns.values():
+                        mine = rel.columns.get(c.name)
+                        if mine is None:
+                            rel.columns[c.name] = LocalColumn(c.name, c.ordinal, c.data_type, set(c.derives))
+                            changed = True
+                        elif not c.derives <= mine.derives:
+                            mine.derives |= c.derives
+                            changed = True
+        for pl in self._done.values():
+            if any(n.startswith("##") and self.globals.get(n) is not None for n in pl.missing_locals):
+                changed = True
+        return changed
 
     def output_columns(self, p: ProgramInfo) -> list[ProjectedColumn] | None:
         pl = self.program(p)
@@ -941,7 +1276,14 @@ class Analyzer:
 
     def _analyze_program(self, p: ProgramInfo) -> ProgramLineage:
         pl = ProgramLineage(p.id, p.kind)
-        ctx = ProgramContext(program=p.name, trigger_parent=p.parent_table)
+        key = p.name.canonical
+        inherited = {n: LocalRelation(r.key, r.name, r.kind,
+                                      {c.name: LocalColumn(c.name, c.ordinal, c.data_type, set(c.derives))
+                                       for c in r.columns.values()}, r.line)
+                     for n, r in self._inherit.get(key, {}).items()}
+        ctx = ProgramContext(program=p.name, trigger_parent=p.parent_table, inherited=inherited)
+        for prm in p.params:
+            ctx.variables[prm.name] = VarSymbol(prm.name, prm.data_type, prm.direction)
         if p.func_type == "multi_tvf" and p.return_var:
             rel = LocalRelation(local_relation_key(p.name, p.return_var), p.return_var, "return_table")
             for i, (c, t) in enumerate(p.return_columns, 1):
@@ -958,6 +1300,19 @@ class Analyzer:
                 return p.batch.file_line(seg.text_line(n)) if n else None
             pl.statements.append(self._statement(seg, ctx, map_line))
         pl.locals = dict(ctx.locals)
+        pl.variables = dict(ctx.variables)
+        pl.missing_locals = set(ctx.missing_locals) - set(ctx.inherited)
+        pl.inherited = set(ctx.inherited)
+        pl.output_params = [
+            ProjectedColumn(prm.name, i, frozenset(ctx.variables[prm.name].derives),
+                            "direct" if len(ctx.variables[prm.name].derives) <= 1 else "expression",
+                            False, prm.data_type)
+            for i, prm in enumerate((x for x in p.params if x.direction == "out"), 1)]
+        if p.func_type == "scalar":
+            for s in pl.statements:
+                if s.kind == "RETURN" and s.result_set:
+                    for c in s.result_set:
+                        pl.return_refs |= c.refs
         # output columns
         if p.kind == "view" or p.func_type == "inline_tvf":
             body = [s for s in pl.statements if s.result_set is not None]
@@ -994,20 +1349,26 @@ class Analyzer:
                 r.record(fake, None, refs, frozenset({"pseudo"}), "update_check")
             text = "SELECT 1 WHERE " + text
             r.where_clause = "condition"
-        elif seg.kind in ("EXEC", "THROW", "PRINT", "RAISERROR", "TRANSACTION", "COMMIT", "ROLLBACK", "SAVE",
+        elif seg.kind in ("THROW", "PRINT", "RAISERROR", "TRANSACTION", "COMMIT", "ROLLBACK", "SAVE",
                           "BREAK", "CONTINUE", "WAITFOR", "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "REVERT"):
-            return lin   # EXEC: M3 (procedures.py); the rest carry no lineage
+            return lin   # no lineage
         elif seg.kind == "RETURN":
             text = _return_as_select(text)
             if text is None:
                 return lin   # bare RETURN
         text, into = normalize_statement(text)
+        r.seg_text = text
+        if seg.kind == "EXEC" and exec_string_inner(text) is not None:
+            r.exec_string(text, map_line(1))   # EXEC ('…' + @x): sqlglot mis-parses the string expression
+            return lin
         try:
             stmts = [s for s in sqlglot.parse(text, read="tsql", error_level=ErrorLevel.IGNORE) if s is not None]
         except Exception as e:   # noqa: BLE001 — sqlglot can raise on pathological input even with IGNORE
             lin.parsed = False
             lin.warnings.append(f"parse error: {e}")
             return lin
+        # an unknown statement (DBCC, BULK INSERT, CHECKPOINT …) comes back as a bare Column / Alias expression
+        stmts = [s for s in stmts if not isinstance(s, _BARE_EXPRESSIONS)]
         if not stmts or all(isinstance(s, exp.Command) for s in stmts):
             lin.parsed = False
             lin.warnings.append(f"unparsed {seg.kind} statement")
@@ -1015,22 +1376,34 @@ class Analyzer:
         if len(stmts) > 1:
             lin.warnings.append(f"segment parsed as {len(stmts)} statements")
         for st in stmts:
-            r.statement(st, into)
+            try:
+                r.statement(st, into)
+            except ValueError as e:   # malformed names in IGNORE-mode trees; keep what was resolved so far
+                lin.parsed = False
+                lin.warnings.append(f"resolve error: {e}")
         if seg.kind == "CONDITION":
             lin.result_set = None
         return lin
+
+    def analyze_text(self, text: str, ctx: ProgramContext,
+                     map_line: Callable[[int | None], int | None]) -> list[StatementLineage]:
+        """Segment ``text`` and resolve each statement in ``ctx``; ``map_line(seg, n)`` gives file lines."""
+        segs = segment(text)
+        out = []
+        for seg in segs.segments:
+            def seg_line(n: int | None, seg: Segment = seg) -> int | None:
+                return map_line(seg.text_line(n)) if n else None
+            st = self._statement(seg, ctx, seg_line)
+            out.append(st)
+        if not segs.segments and text.strip():
+            out.append(StatementLineage("UNKNOWN", map_line(1), map_line(1), text, parsed=False))
+        return out
 
     def analyze_sql(self, sql: str, *, program: ObjectName | None = None,
                     trigger_parent: ObjectName | None = None, line_offset: int = 0) -> list[StatementLineage]:
         """Resolve free-standing statements (tests, Batch 2). Local relations persist across them."""
         ctx = ProgramContext(program=program or _INLINE_PROGRAM, trigger_parent=trigger_parent)
-        segs = segment(sql)
-        out = []
-        for seg in segs.segments:
-            def map_line(n: int | None, seg: Segment = seg) -> int | None:
-                return line_offset + seg.text_line(n) if n else None
-            out.append(self._statement(seg, ctx, map_line))
-        return out
+        return self.analyze_text(sql, ctx, lambda n: line_offset + n if n else None)
 
 
 def analyze_batch1(catalog: Catalog) -> dict[str, ProgramLineage]:

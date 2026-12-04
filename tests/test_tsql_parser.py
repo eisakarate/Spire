@@ -774,6 +774,8 @@ class TestScopedAliasResolution:
         for p in batch1_catalog.programs.values():
             pl = batch1_analyzer.program(p)
             known |= {f"ocol:{p.name.canonical}.{c.name}" for c in pl.output_columns or []}
+            known |= {f"ocol:{p.name.canonical}.{rs}.{c.name}" for rs, cols in pl.result_set_columns() for c in cols}
+            known |= {f"ocol:{p.name.canonical}.{c.name}" for c in pl.output_params}
         phantoms = {"o", "o2", "s", "b", "t", "os", "ls", "r", "sub", "ship", "rankedorders", "lateststatus",
                     "#temporders", "#batch", "#dir", "#staging", "@processed", "@result"}
         for p in batch1_catalog.programs.values():
@@ -875,3 +877,425 @@ class TestSynonyms:
         assert (r.kind, r.id, r.via_synonym) == ("table", "table:dbo.orders", "synonym:dbo.syn_orders")
         r = batch1_catalog.resolve(parse_object_name("dbo.syn_RemoteOrders"))
         assert r.kind == "external" and r.name.full == "remotedb.dbo.orders"
+
+
+# ============================================================================================================
+# M3 — program lineage: UDFs, procedures, local relations, variables, dynamic SQL (groups F–L)
+# ============================================================================================================
+
+TIER_FN = "func:dbo.fn_getcustomertierdiscount"
+PROCESS = "proc:dbo.usp_processorderbatch"
+NIGHTLY = "proc:dbo.usp_runnightlybatch"
+ARCHIVE = "proc:dbo.usp_archiveclosedorders"
+WRITE_AUDIT = "proc:dbo.usp_writeauditentry"
+
+M3_EXTRA_SQL = """
+CREATE TYPE dbo.IdList AS TABLE (Id INT);
+GO
+CREATE PROCEDURE dbo.usp_Child AS
+BEGIN
+    INSERT INTO dbo.AuditLog (EntityName, EntityId) SELECT N'w', w.CustomerId FROM #Work AS w;
+END;
+GO
+CREATE PROCEDURE dbo.usp_Parent AS
+BEGIN
+    SELECT c.CustomerId INTO #Work FROM dbo.Customers AS c;
+    EXEC dbo.usp_Child;
+END;
+GO
+CREATE PROCEDURE dbo.usp_Orphan AS
+    SELECT x.CustomerId FROM #NoCreator AS x;
+GO
+CREATE PROCEDURE dbo.usp_GlobalReader AS
+    SELECT g.Code FROM ##Shared AS g;
+GO
+CREATE PROCEDURE dbo.usp_GlobalWriter AS
+BEGIN
+    SELECT c.CustomerCode AS Code INTO ##Shared FROM dbo.Customers AS c;
+END;
+GO
+CREATE SYNONYM dbo.syn_Child FOR dbo.usp_Child;
+GO
+CREATE PROCEDURE dbo.usp_ViaSynonym AS
+    EXEC dbo.syn_Child;
+GO
+CREATE PROCEDURE dbo.usp_Dyn @col SYSNAME, @proc SYSNAME, @ids dbo.IdList READONLY, @d INT = 5 AS
+BEGIN
+    DECLARE @sql NVARCHAR(MAX) = N'SELECT Email';
+    SET @sql += N' FROM dbo.Customers WHERE ' + QUOTENAME(@col) + N' = 1';
+    EXEC (@sql);
+    EXEC ('SELECT Carrier FROM dbo.Shipments');
+    EXEC @proc;
+    EXEC dbo.usp_Dyn N'x', N'y', DEFAULT;
+    EXEC sp_executesql N'SELECT nope FROM';
+END;
+GO
+"""
+
+
+@pytest.fixture(scope="session")
+def batch1_model(batch1_sources):
+    from spire.sql.batch1_loader import load_batch1
+
+    return load_batch1(batch1_sources)
+
+
+@pytest.fixture(scope="session")
+def m3_model(batch1_sources):
+    from spire.sql.batch1_loader import load_batch1
+
+    return load_batch1([batch1_sources[0], SqlSourceFile.from_text("m3_extra.sql", M3_EXTRA_SQL)])
+
+
+class TestBatch1Loader:
+    def test_clean_load(self, batch1_model):
+        assert batch1_model.warnings == []
+        assert len(batch1_model.programs) == 16
+
+    def test_flags_match_plan(self, batch1_model):
+        got = {f: {pid.split(":", 1)[1] for pid, fl in batch1_model.flags.items() if getattr(fl, f)}
+               for f in FLAG_NAMES}
+        assert got == {f: set(EXPECTED_FLAGS.get(f, ())) for f in FLAG_NAMES}
+
+    def test_ocol_counts(self, batch1_model):
+        from collections import Counter
+
+        oc = batch1_model.ocols()
+        assert Counter(o.ocol_kind for o in oc.values()) == {"view": 12, "tvf": 8, "result_set": 14,
+                                                              "output_param": 2}
+        assert len(oc) == 36
+
+    def test_program_lookup(self, batch1_model):
+        assert batch1_model.program("[dbo].[usp_ProcessOrderBatch]") is batch1_model.program(PROCESS)
+
+
+# --- F: scalar UDF call sites -----------------------------------------------------------------------------
+class TestScalarUdf:
+    def test_view_select_list_call_sites(self, batch1_analyzer):
+        inv = batch1_analyzer.program("dbo.vw_orderfinancials").invokes
+        assert [(u.func_id, u.clause, u.line) for u in inv] == [(TIER_FN, "select", 5), (TIER_FN, "select", 6)]
+        assert all([(a.param, a.derives) for a in u.args] == [("@customerid", {"column:dbo.orders.customerid"})]
+                   for u in inv)
+
+    def test_computed_and_check_links(self, batch1_model):
+        links = {l.consumer: l for l in batch1_model.expression_links}
+        net = links["column:dbo.orders.netamount"]
+        assert net.clause == "computed"
+        assert net.computes == {"column:dbo.orders.subtotal", "column:dbo.orders.customerid"}
+        assert [(u.func_id, u.clause, u.line) for u in net.invokes] == [(TIER_FN, "computed", 11)]
+        ck = links["constraint:dbo.ck_orders_discountcap"]
+        assert [(u.func_id, u.clause, u.line) for u in ck.invokes] == [(TIER_FN, "check", 13)]
+        assert ck.invokes[0].args[0].derives == {"column:dbo.orders.customerid"}
+
+    def test_defaults_without_udf_not_linked(self, batch1_model):
+        assert {l.clause for l in batch1_model.expression_links} == {"computed", "check"}
+
+    def test_return_refs(self, batch1_analyzer):
+        pl = batch1_analyzer.program("dbo.fn_getcustomertierdiscount")
+        assert pl.return_refs == {"column:dbo.customers.loyaltytier"}
+        assert pl.variables["@tier"].derives == {"column:dbo.customers.loyaltytier"}
+
+    def test_where_and_set_call_sites(self, batch1_analyzer):
+        stmts = batch1_analyzer.analyze_sql(
+            "DECLARE @r DECIMAL(5,4);\n"
+            "SET @r = dbo.fn_GetCustomerTierDiscount(1);\n"
+            "SELECT o.OrderId FROM dbo.Orders o\nWHERE dbo.fn_GetCustomerTierDiscount(o.CustomerId) > 0.1")
+        calls = [(u.func_id, u.clause, u.line) for s in stmts for u in s.invokes]
+        assert calls == [(TIER_FN, "set", 2), (TIER_FN, "where", 4)]
+
+    def test_builtins_are_not_udfs(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql("SELECT ISNULL(o.Status, ''), CONCAT(o.Status, 'x'), SYSUTCDATETIME(), "
+                                         "UPPER(o.Status) FROM dbo.Orders o")[0]
+        assert st.invokes == [] and not st.unresolved
+
+
+# --- G: inline TVF ----------------------------------------------------------------------------------------
+class TestInlineTvf:
+    def test_output_columns(self, batch1_analyzer):
+        cols = batch1_analyzer.program("dbo.fn_getactiveordersbycustomer").output_columns
+        assert [(c.name, c.refs, c.data_type) for c in cols] == [
+            ("orderid", {"column:dbo.orders.orderid"}, "int"),
+            ("orderdate", {"column:dbo.orders.orderdate"}, "datetime2(0)"),
+            ("status", {ORDERS_STATUS}, "varchar(20)"),
+            ("ordertotal", {"column:dbo.orders.subtotal"}, "decimal(12,2)")]
+
+    def test_predicate_only_columns_not_projected(self, batch1_analyzer):
+        cols = batch1_analyzer.program("dbo.fn_getactiveordersbycustomer").output_columns
+        assert all("column:dbo.customers.customercode" not in c.refs for c in cols)
+
+    def test_apply_arg_read(self, batch1_analyzer):
+        u = _reads(batch1_analyzer, "dbo.usp_runnightlyorderetl", "column:dbo.customers.customercode")
+        assert "apply_arg" in u.clauses and 11 in u.lines
+
+    def test_consumer_binds_to_ocol(self, batch1_analyzer):
+        r = _refs(batch1_analyzer, "dbo.usp_runnightlyorderetl", "f.OrderTotal")[0]
+        assert r.binds_to == {"ocol:dbo.fn_getactiveordersbycustomer.ordertotal"}
+
+
+# --- H: multi-statement TVF -------------------------------------------------------------------------------
+class TestMultiStatementTvf:
+    def test_result_columns(self, batch1_analyzer):
+        cols = batch1_analyzer.program("dbo.fn_buildordersummary").output_columns
+        assert [(c.name, c.refs, c.data_type) for c in cols] == [
+            ("customerid", {"column:dbo.orders.customerid"}, "int"),
+            ("ordercount", {"column:dbo.orders.orderid"}, "int"),
+            ("grosstotal", {"column:dbo.orderitems.quantity", "column:dbo.orderitems.unitprice"}, "decimal(18,2)"),
+            ("laststatus", {ORDERS_STATUS}, "varchar(20)")]
+
+    def test_result_is_local_not_node(self, batch1_analyzer):
+        pl = batch1_analyzer.program("dbo.fn_buildordersummary")
+        assert "@result" in pl.locals and not any("@result" in w for w in pl.writes())
+
+    def test_consumer_reads_ocols(self, batch1_analyzer):
+        u = _reads(batch1_analyzer, "dbo.usp_runnightlyorderetl", "ocol:dbo.fn_buildordersummary.laststatus")
+        assert u is not None and u.lines == {25}
+
+
+# --- I: procedure signatures & output parameters ----------------------------------------------------------
+class TestProcedureSignatures:
+    @pytest.mark.parametrize("proc, params", [
+        ("dbo.usp_writeauditentry", [("@entityname", "sysname", "in", None), ("@entityid", "int", "in", None),
+                                     ("@note", "nvarchar(400)", "in", None)]),
+        ("dbo.usp_getordersbystatus", [("@status", "varchar(20)", "in", None)]),
+        ("dbo.usp_processorderbatch", [("@status", "varchar(20)", "in", None),
+                                       ("@laststatus", "varchar(20)", "out", None),
+                                       ("@processedcount", "int", "out", None)]),
+        ("dbo.usp_searchcustomers", [("@namepattern", "nvarchar(100)", "in", None),
+                                     ("@sortcolumn", "sysname", "in", "N'FullName'")]),
+        ("dbo.usp_runnightlyorderetl", [("@since", "date", "in", None)]),
+        ("dbo.usp_getcustomerstatusreport", [("@customerid", "int", "in", None)]),
+        ("dbo.usp_refreshstatusranking", []),
+        ("dbo.usp_runnightlybatch", []),
+        ("dbo.usp_listcustomerdirectory", []),
+        ("dbo.usp_archiveclosedorders", []),
+    ])
+    def test_params(self, batch1_catalog, proc, params):
+        assert [(p.name, p.data_type, p.direction, p.default) for p in batch1_catalog.program(proc).params] == params
+
+    def test_readonly_tvp(self, m3_model):
+        ids = next(p for p in m3_model.catalog.program("dbo.usp_dyn").params if p.name == "@ids")
+        assert ids.readonly and ids.data_type == "dbo.idlist"
+
+    def test_output_param_ocols(self, batch1_analyzer):
+        outs = {c.name: c for c in batch1_analyzer.program("dbo.usp_processorderbatch").output_params}
+        assert outs["@laststatus"].refs == {ORDERS_STATUS}                  # via #TempOrders
+        assert outs["@laststatus"].data_type == "varchar(20)"
+        assert outs["@processedcount"].refs == frozenset()                  # COUNT(*)
+
+    def test_caller_variable_derives_from_output_param(self, batch1_analyzer):
+        v = batch1_analyzer.program("dbo.usp_runnightlybatch").variables
+        assert v["@last"].derives == {"ocol:dbo.usp_processorderbatch.@laststatus"}
+        assert v["@cnt"].derives == {"ocol:dbo.usp_processorderbatch.@processedcount"}
+
+
+# --- J: procedure calls -----------------------------------------------------------------------------------
+EXPECTED_EXEC_BY = {   # (callee, caller): [(line, in_try_catch, insert_exec_target)]
+    ("proc:dbo.usp_getordersbystatus", PROCESS): [(29, False, "#batch")],
+    ("proc:dbo.usp_listcustomerdirectory", ARCHIVE): [(126, False, "#dir")],
+    (PROCESS, NIGHTLY): [(101, True, None)],
+    ("proc:dbo.usp_refreshstatusranking", NIGHTLY): [(102, True, None)],
+    (WRITE_AUDIT, ARCHIVE): [(127, False, None)],
+    (WRITE_AUDIT, PROCESS): [(50, False, None)],
+    (WRITE_AUDIT, NIGHTLY): [(104, True, None), (108, True, None)],
+}
+
+
+class TestProcedureCalls:
+    def test_exec_by_pairs(self, batch1_model):
+        got = {k: [(s.line, s.in_try_catch, s.insert_exec_target) for s in v]
+               for k, v in batch1_model.exec_edges().items()}
+        assert got == EXPECTED_EXEC_BY
+        assert sum(len(v) for v in got.values()) == 8
+
+    def _site(self, model, caller, line):
+        return next(c for c in model.programs[caller].calls if c.line == line)
+
+    def test_named_args_and_output_bindings(self, batch1_model):
+        s = self._site(batch1_model, NIGHTLY, 101)
+        assert s.return_var == "@rc" and s.in_try and not s.in_catch
+        assert s.output_bindings == {"@laststatus": "@last", "@processedcount": "@cnt"}
+        assert [(a.param, a.kind, a.value or a.var, a.arg_type, a.param_type, a.output) for a in s.args] == [
+            ("@status", "literal", "'Open'", "varchar", "varchar(20)", False),
+            ("@laststatus", "variable", "@last", "varchar(20)", "varchar(20)", True),
+            ("@processedcount", "variable", "@cnt", "int", "int", True)]
+
+    def test_positional_args(self, batch1_model):
+        s = self._site(batch1_model, NIGHTLY, 104)
+        assert [(a.param, a.kind) for a in s.args] == [("@entityname", "literal"), ("@entityid", "variable"),
+                                                       ("@note", "literal")]
+        assert s.args[1].derives == {"ocol:dbo.usp_processorderbatch.@processedcount"}
+
+    def test_catch_block(self, batch1_model):
+        s = self._site(batch1_model, NIGHTLY, 108)
+        assert s.in_catch and not s.in_try and s.args[2].var == "@err"
+
+    def test_variable_arg(self, batch1_model):
+        s = self._site(batch1_model, PROCESS, 50)
+        assert (s.args[2].kind, s.args[2].var, s.args[2].arg_type) == ("variable", "@note", "nvarchar(400)")
+
+    def test_three_part_local_call(self, batch1_model):
+        s = self._site(batch1_model, NIGHTLY, 102)
+        assert s.callee_id == "proc:dbo.usp_refreshstatusranking" and not s.external
+
+    def test_default_arg(self, m3_model):
+        s = next(c for c in m3_model.program("dbo.usp_dyn").calls if c.callee_id == "proc:dbo.usp_dyn")
+        assert [(a.param, a.kind) for a in s.args] == [("@col", "literal"), ("@proc", "literal"), ("@ids", "default")]
+
+    def test_exec_variable_proc_is_dynamic(self, m3_model):
+        pl = m3_model.program("dbo.usp_dyn")
+        s = next(c for c in pl.calls if c.dynamic)
+        assert (s.callee, s.callee_id) == ("@proc", None)
+        assert ("proc:dbo.usp_dyn", "proc:dbo.usp_dyn") in m3_model.exec_edges()
+        assert all(k[0] is not None for k in m3_model.exec_edges())
+        assert "exec_variable_proc" in [d.kind for d in pl.dynamic]
+
+    def test_sp_executesql_is_not_a_proc_call(self, batch1_model):
+        pl = batch1_model.program("dbo.usp_searchcustomers")
+        assert pl.calls == [] and [d.kind for d in pl.dynamic] == ["sp_executesql"]
+
+    def test_exec_through_synonym(self, m3_model):
+        s = m3_model.program("dbo.usp_viasynonym").calls[0]
+        assert s.callee_id == "proc:dbo.usp_child" and s.via_synonym == "synonym:dbo.syn_child"
+
+    def test_unknown_callee_is_unresolved(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql("EXEC dbo.usp_DoesNotExist 1")[0]
+        assert st.calls[0].callee_id is None and "dbo.usp_doesnotexist" in st.unresolved
+
+    def test_system_and_external_callees(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql("EXEC sp_help 'dbo.Orders';\nEXEC RemoteDB.dbo.usp_X")
+        assert st[0].calls[0].system and not st[0].unresolved
+        assert st[1].calls[0].external and st[1].unresolved == ["remotedb.dbo.usp_x"]
+
+
+# --- K: result sets & positional contracts ----------------------------------------------------------------
+class TestResultSetsAndPositional:
+    @pytest.mark.parametrize("proc, cols, wildcard", [
+        ("dbo.usp_getordersbystatus", [("orderid", "int"), ("customerid", "int"), ("status", "varchar(20)"),
+                                       ("subtotal", "decimal(12,2)")], False),
+        ("dbo.usp_listcustomerdirectory", [("customerid", "int"), ("customercode", "varchar(20)"),
+                                           ("fullname", "nvarchar(100)"), ("email", "varchar(200)"),
+                                           ("loyaltytier", "tinyint"), ("createdat", "datetime2(0)")], True),
+        ("dbo.usp_getcustomerstatusreport", [("fullname", "nvarchar(100)"), ("currentstatus", "varchar(20)"),
+                                             ("statusrank", "int"), ("lastshippedat", None)], False),
+    ])
+    def test_result_sets(self, batch1_analyzer, proc, cols, wildcard):
+        pl = batch1_analyzer.program(proc)
+        sets = pl.result_set_columns()
+        assert [rs for rs, _ in sets] == ["rs1"]
+        assert [(c.name, c.data_type) for c in sets[0][1]] == cols
+        assert pl.rs_wildcard is wildcard
+
+    @pytest.mark.parametrize("proc", ["dbo.usp_processorderbatch", "dbo.usp_runnightlyorderetl",
+                                      "dbo.usp_searchcustomers", "dbo.usp_writeauditentry"])
+    def test_no_static_result_set(self, batch1_analyzer, proc):
+        assert batch1_analyzer.program(proc).result_set_columns() == []   # SELECT INTO / @v = … don't count
+
+    def test_insert_exec_batch(self, batch1_analyzer):
+        rel = batch1_analyzer.program("dbo.usp_processorderbatch").locals["#batch"]
+        assert {c.name: c.derives for c in rel.columns.values()} == {
+            c: {f"ocol:dbo.usp_getordersbystatus.rs1.{c}"} for c in ("orderid", "customerid", "status", "subtotal")}
+
+    def test_insert_exec_dir(self, batch1_analyzer):
+        rel = batch1_analyzer.program("dbo.usp_archiveclosedorders").locals["#dir"]
+        assert [(c.name, c.derives) for c in rel.columns.values()] == [
+            (c, {f"ocol:dbo.usp_listcustomerdirectory.rs1.{c}"})
+            for c in ("customerid", "customercode", "fullname", "email", "loyaltytier", "createdat")]
+
+    def test_positional_insert_select_star(self, batch1_analyzer):
+        w = batch1_analyzer.program("dbo.usp_archiveclosedorders").writes()
+        cols = ("orderid", "customerid", "orderdate", "status", "subtotal", "netamount")
+        for c in cols:
+            assert w[f"column:dbo.orderarchive.{c}"].derives == {f"column:dbo.orders.{c}"}
+            assert w[f"column:dbo.orderarchive.{c}"].positional
+
+    def test_insert_exec_count_mismatch(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql(
+            "CREATE TABLE #two (a INT, b INT);\nINSERT INTO #two EXEC dbo.usp_GetOrdersByStatus 'Open'")[1]
+        assert any(w.startswith("insert_exec_count_mismatch") for w in st.warnings)
+        assert st.calls[0].insert_exec_target == "#two"
+
+    def test_insert_exec_into_table(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql(
+            "INSERT INTO dbo.OrderSummary (OrderId, CustomerId, CurrentStatus, StatusRank)\n"
+            "EXEC dbo.usp_GetOrdersByStatus @Status = 'Open'")[0]
+        w = st.writes["column:dbo.ordersummary.currentstatus"]
+        assert w.derives == {"ocol:dbo.usp_getordersbystatus.rs1.status"} and "insert_exec" in w.ops
+        assert st.calls[0].insert_exec_target == "table:dbo.ordersummary"
+
+
+# --- L: local relations, variables, dynamic SQL -----------------------------------------------------------
+class TestLocalRelationsAndVariables:
+    def test_select_into_temp(self, batch1_analyzer):
+        rel = batch1_analyzer.program("dbo.usp_processorderbatch").locals["#temporders"]
+        assert [c.name for c in rel.columns.values()] == ["orderid", "customerid", "status", "shippedat"]
+        assert rel.key == "__local__.dbo.usp_processorderbatch.#temporders"
+
+    def test_transitive_temp_to_persisted(self, batch1_analyzer):
+        w = batch1_analyzer.program("dbo.usp_processorderbatch").writes()
+        assert w["column:dbo.ordersummary.currentstatus"].derives == {ORDERS_STATUS}
+
+    def test_same_temp_name_isolated(self, batch1_analyzer):
+        an = batch1_analyzer
+        a = an.analyze_sql("SELECT o.Status INTO #t FROM dbo.Orders o", program=ObjectName("p1"))
+        b = an.analyze_sql("SELECT c.Email AS Status INTO #t FROM dbo.Customers c;\n"
+                           "INSERT INTO dbo.OrderSummary (CurrentStatus) SELECT t.Status FROM #t t",
+                           program=ObjectName("p2"))
+        assert b[1].writes["column:dbo.ordersummary.currentstatus"].derives == {"column:dbo.customers.email"}
+        assert a[0].local_writes.keys() != b[0].local_writes.keys()
+
+    def test_table_variable(self, batch1_analyzer):
+        rel = batch1_analyzer.program("dbo.usp_runnightlyorderetl").locals["@processed"]
+        assert rel.kind == "table_var"
+        assert rel.columns["orderid"].derives == {"ocol:dbo.fn_getactiveordersbycustomer.orderid"}
+
+    def test_inherited_temp(self, m3_model):
+        child = m3_model.program("dbo.usp_child")
+        assert child.inherited == {"#work"} and child.missing_locals == set() and child.unresolved == []
+        w = child.writes()["column:dbo.auditlog.entityid"]
+        assert w.derives == {"column:dbo.customers.customerid"}
+        assert "inherited" in child.reads()["column:dbo.customers.customerid"].via
+
+    def test_temp_without_creator_is_unresolved(self, m3_model):
+        pl = m3_model.program("dbo.usp_orphan")
+        assert pl.missing_locals == {"#nocreator"} and "#nocreator" in pl.unresolved
+
+    def test_global_temp_links_writer_and_reader(self, m3_model):
+        writer, reader = m3_model.program("dbo.usp_globalwriter"), m3_model.program("dbo.usp_globalreader")
+        assert writer.writes()["temp:##shared.code"].derives == {"column:dbo.customers.customercode"}
+        assert "temp:##shared" in writer.writes()
+        assert "temp:##shared.code" in reader.reads() and reader.unresolved == []   # reader sorts before writer
+        assert m3_model.analyzer.globals.get("##shared").created_by == "dbo.usp_globalwriter"
+
+    def test_scalar_variable_lineage(self, batch1_analyzer):
+        v = batch1_analyzer.program("dbo.usp_processorderbatch").variables
+        assert v["@laststatus"].derives == {ORDERS_STATUS}
+        assert v["@note"].data_type == "nvarchar(400)" and v["@status"].direction == "in"
+
+    def test_variable_flows_into_write(self, batch1_analyzer):
+        stmts = batch1_analyzer.analyze_sql(
+            "DECLARE @s VARCHAR(20);\nSELECT @s = o.Status FROM dbo.Orders o;\n"
+            "UPDATE dbo.OrderSummary SET CurrentStatus = @s")
+        assert stmts[2].writes["column:dbo.ordersummary.currentstatus"].derives == {ORDERS_STATUS}
+
+    def test_dynamic_assembly(self, m3_model):
+        d = next(x for x in m3_model.program("dbo.usp_dyn").dynamic if x.kind == "exec_string" and x.placeholders)
+        assert d.text == "SELECT Email FROM dbo.Customers WHERE  __dyn_1__  = 1" and d.parsed
+
+    def test_dynamic_reads(self, m3_model):
+        pl = m3_model.program("dbo.usp_dyn")
+        assert "dynamic" in pl.reads()["column:dbo.customers.email"].via
+        assert {"dynamic", "dynamic_unresolved"} <= pl.object_reads()["table:dbo.customers"].via
+        assert "dynamic" in pl.reads()["column:dbo.shipments.carrier"].via        # EXEC ('literal')
+
+    def test_unparseable_dynamic_falls_back_to_literal_scan(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql("EXEC sp_executesql N'DBCC CHECKTABLE (''Orders'')'")[0]
+        d = st.dynamic[0]
+        assert not d.parsed and "table:dbo.orders" in d.literal_mentions
+        assert "literal" in st.object_reads["table:dbo.orders"].via
+
+    def test_search_customers(self, batch1_analyzer):
+        pl = batch1_analyzer.program("dbo.usp_searchcustomers")
+        d = pl.dynamic[0]
+        assert d.placeholders == 1 and d.parsed and d.line == 41
+        assert {"dynamic", "dynamic_unresolved"} <= pl.object_reads()["table:dbo.customers"].via
+        assert pl.reads()["column:dbo.customers.fullname"].clauses >= {"select", "where"}

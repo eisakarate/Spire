@@ -61,10 +61,26 @@ class LocalRelation:
 
 
 @dataclass
+class VarSymbol:
+    """A scalar variable or parameter (§3.5): declared type plus the refs its value derives from."""
+
+    name: str                           # '@status'
+    data_type: str | None = None
+    direction: str = "local"            # local | in | out (parameters)
+    derives: set[str] = field(default_factory=set)
+    fragments: list[str | None] | None = None   # string assembly for dynamic SQL (None part = unknown)
+    line: int | None = None
+
+
+@dataclass
 class ProgramContext:
     program: ObjectName
     locals: dict[str, LocalRelation] = field(default_factory=dict)   # by lower name ('#t', '@t')
     trigger_parent: ObjectName | None = None
+    variables: dict[str, VarSymbol] = field(default_factory=dict)    # by lower name ('@x')
+    inherited: dict[str, LocalRelation] = field(default_factory=dict)  # #temps created by a caller
+    missing_locals: set[str] = field(default_factory=set)            # used but neither created nor inherited
+    dynamic: bool = False               # resolving assembled dynamic SQL (placeholders are expected)
 
 
 @dataclass

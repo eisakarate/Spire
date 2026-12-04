@@ -451,7 +451,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [x] M2 · [ ] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [ ] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -464,6 +464,17 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-04 **M3 done.** `functions.py`, `procedures.py`, `local_relations.py`, `dynamic_sql.py`, `batch1_loader.py`; `lineage.py` extended. `pytest`: 327 passed. Fixture programs still resolve with zero warnings and zero unresolved refs.
+  - **Plan count corrections:** 36 ocols, not 37 (only 2 output params exist), and 7 distinct `exec_by` pairs over 8 call sites, not 6 pairs / 7 bindings. §8.1 is updated.
+  - **`batch1_loader.load_batch1(paths)`** → `Batch1Model{catalog, analyzer, programs, flags, expression_links, warnings}` with `exec_edges()` (`(callee, caller) → [CallSite]`) and `ocols()` (view / tvf / result_set / output_param). This is the input for the M4 graph builder.
+  - **Two-pass analysis** (`Analyzer.analyze_all`): after pass A, `_link()` copies each caller's `#temp` relation (column derives unioned) into callees that use it without creating it. Pass B re-runs everything. `##global` readers analyzed before their writer are fixed by the same re-run. At most 3 rounds.
+  - **Variables:** parameters are seeded as `VarSymbol`s. `SET`, `SELECT @v =`, `UPDATE … SET @v =` and `DECLARE … =` union `derives` flow-insensitively. A caller's `OUTPUT` receiver derives from `ocol:<callee>.@param`.
+  - **Result sets** are top-level SELECT/WITH statements without `INTO` and without variable assignments. `INSERT … EXEC` maps the callee's `rs1` positionally into the target, with an `insert_exec_count_mismatch` warning.
+  - **Dynamic SQL** is resolved in a sub-context (`dynamic=True`) and merged into the statement with `via: dynamic`. A placeholder in a column position gives a table-level `dynamic_unresolved` read. `EXEC ('…' + @x)` is handled on tokens, because sqlglot mis-parses it. Text that won't parse falls back to `literal_mentions`.
+  - **Robustness fixes found while testing:**
+    - an incomplete `FROM` (empty `Table`) no longer raises
+    - unknown statements (DBCC, BULK INSERT, CHECKPOINT …), which sqlglot returns as bare `Column`/`Alias` expressions, are now marked unparsed instead of resolving phantom columns
+  - **Known gap:** multi-statement TVF output columns don't keep an aggregate transform (`@Result.ordercount` shows `direct`), because local columns track derives only.
 - 2026-12-03 **M2 done.** `catalog.py`, `segments.py` (new), `symbols.py`, `rewrite.py`, `lineage.py`; golden `expected/batch1_catalog.json`. `pytest`: 260 passed. All 16 fixture programs resolve with zero warnings and zero unresolved refs.
   - **Custom resolver, not sqlglot `qualify()`.** `lineage.py` walks the AST over `symbols.py` scopes. Synonyms, TVF calls, locals and `inserted`/`deleted` map straight to `Source`s, so `rewrite.py` holds only the pre-parse text fixes:
     - `OUTPUT … INTO`: sqlglot drops the rest of the statement, including `WHERE`.
@@ -856,14 +867,14 @@ GO
 - **Constraints (20):** PK 7 (2 `$auto`), FK 3 (1 `$auto`), DEFAULT 7 (1 `$auto`), CHECK 2, INDEX 1.
 - **Synonyms (2):** `syn_orders` → `table:dbo.orders` (resolved); `syn_remoteorders` → external `remotedb.dbo.orders` (unresolved).
 - **Programs:** functions 3 (scalar / inline_tvf / multi_tvf), views 2, triggers 1, **procs 10**.
-- **Ocols (37):**
+- **Ocols (36):**
   - view/TVF 20
   - result sets 14:
     - `usp_getordersbystatus.rs1` 4
     - `usp_listcustomerdirectory.rs1` 6, wildcard
     - `usp_getcustomerstatusreport.rs1` 4
-  - output params 3: `usp_processorderbatch.@laststatus`, `@processedcount`; the dynamic search proc has no static rs
-- **`exec_by` edges (6 distinct pairs):**
+  - output params 2: `usp_processorderbatch.@laststatus`, `@processedcount`; the dynamic search proc has no static rs
+- **`exec_by` edges (7 distinct pairs, 8 call sites):**
   - writeaudit→processorderbatch
   - writeaudit→runnightlybatch (2 call sites, `in_try_catch` true for both)
   - writeaudit→archiveclosedorders
@@ -872,7 +883,7 @@ GO
   - refreshstatusranking→runnightlybatch (3-part)
   - listcustomerdirectory→archiveclosedorders (insert_exec)
 
-  That makes 7 bindings in total, including the repeated pair.
+  That makes 8 call sites in total, including the repeated pair. (Corrected in M3: the earlier text said 6 pairs / 7 bindings.)
 - **Data-flow `derives` into persisted columns:**
   - `orders.status → ordersummary.currentstatus` (by processorderbatch via `#temporders`, and by refreshstatusranking via CTEs)
   - `orders.orderid → ordersummary.orderid`
