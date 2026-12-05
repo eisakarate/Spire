@@ -1,0 +1,59 @@
+{
+ "file": "06_status_to_int.sql",
+ "events": [
+  {
+   "type": "TYPE_CHANGE",
+   "target": "column:dbo.orders.status",
+   "flags": ["data_conversion_risk", "family_change", "implicit_nullability_change"],
+   "blockers": {
+    "constraint:dbo.df_orders_status": "DEFAULT_CONSTRAINT",
+    "constraint:dbo.orders.ix_orders_customerid_orderdate": "INDEX"
+   },
+   "info": [],
+   "hops": {
+    "1": ["proc:dbo.usp_processorderbatch", "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_getordersbystatus",
+          "proc:dbo.usp_runnightlyorderetl", "func:dbo.fn_getactiveordersbycustomer", "func:dbo.fn_buildordersummary",
+          "trigger:dbo.trg_orders_statusaudit", "proc:dbo.usp_archiveclosedorders"],
+    "2": ["proc:dbo.usp_getcustomerstatusreport", "proc:dbo.usp_runnightlybatch"]
+   },
+   "severity": {
+    "proc:dbo.usp_processorderbatch": "hard",
+    "proc:dbo.usp_refreshstatusranking": "hard",
+    "proc:dbo.usp_getordersbystatus": "soft",
+    "proc:dbo.usp_runnightlyorderetl": "hard",
+    "func:dbo.fn_getactiveordersbycustomer": "hard",
+    "func:dbo.fn_buildordersummary": "soft",
+    "trigger:dbo.trg_orders_statusaudit": "soft",
+    "proc:dbo.usp_archiveclosedorders": "hard",
+    "proc:dbo.usp_getcustomerstatusreport": "soft",
+    "proc:dbo.usp_runnightlybatch": "soft"
+   },
+   "flags_required": {
+    "proc:dbo.usp_processorderbatch": ["literal_type_conflict", "param_type_conflict"],
+    "proc:dbo.usp_refreshstatusranking": ["literal_type_conflict", "implicit_conversion"],
+    "proc:dbo.usp_getordersbystatus": ["param_type_conflict", "result_set_type_change"],
+    "proc:dbo.usp_runnightlyorderetl": ["literal_type_conflict"],
+    "func:dbo.fn_getactiveordersbycustomer": ["literal_type_conflict"],
+    "func:dbo.fn_buildordersummary": ["implicit_conversion"],
+    "trigger:dbo.trg_orders_statusaudit": ["implicit_conversion"],
+    "proc:dbo.usp_archiveclosedorders": ["literal_type_conflict"],
+    "proc:dbo.usp_getcustomerstatusreport": ["data_path"],
+    "proc:dbo.usp_runnightlybatch": ["caught_by_try"]
+   },
+   "needs_review": [],
+   "path_kind": {"proc:dbo.usp_getcustomerstatusreport": "data", "proc:dbo.usp_runnightlybatch": "call"},
+   "required_paths": [
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_processorderbatch", "column:dbo.ordersummary.currentstatus",
+               "proc:dbo.usp_getcustomerstatusreport"], "kind": "data"},
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_processorderbatch", "proc:dbo.usp_runnightlybatch"], "kind": "call"},
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_getordersbystatus", "ocol:dbo.usp_getordersbystatus.rs1.status",
+               "proc:dbo.usp_processorderbatch"], "kind": "call"},
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_processorderbatch", "ocol:dbo.usp_processorderbatch.@laststatus",
+               "proc:dbo.usp_runnightlybatch"], "kind": "call"}
+   ],
+   "forbidden": ["proc:dbo.usp_writeauditentry", "view:dbo.vw_orderfinancials", "view:dbo.vw_customerdirectory",
+                 "proc:dbo.usp_listcustomerdirectory"],
+   "forbidden_paths": []
+  }
+ ]
+}

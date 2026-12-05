@@ -1,0 +1,79 @@
+{
+ "file": "04_schemabound_lock.sql",
+ "events": [
+  {
+   "type": "TYPE_CHANGE",
+   "target": "column:dbo.orders.subtotal",
+   "flags": ["widening"],
+   "blockers": {
+    "view:dbo.vw_orderfinancials": "SCHEMABINDING",
+    "column:dbo.orders.netamount": "COMPUTED_COLUMN",
+    "constraint:dbo.df_orders_subtotal": "DEFAULT_CONSTRAINT"
+   },
+   "info": [],
+   "hops": {
+    "1": ["view:dbo.vw_orderfinancials", "func:dbo.fn_getactiveordersbycustomer", "column:dbo.orders.netamount",
+          "proc:dbo.usp_getordersbystatus", "proc:dbo.usp_archiveclosedorders"],
+    "2": ["proc:dbo.usp_runnightlyorderetl", "proc:dbo.usp_processorderbatch"]
+   },
+   "severity": {
+    "view:dbo.vw_orderfinancials": "soft",
+    "func:dbo.fn_getactiveordersbycustomer": "soft",
+    "column:dbo.orders.netamount": "soft",
+    "proc:dbo.usp_getordersbystatus": "soft",
+    "proc:dbo.usp_archiveclosedorders": "soft",
+    "proc:dbo.usp_runnightlyorderetl": "soft",
+    "proc:dbo.usp_processorderbatch": "soft"
+   },
+   "flags_required": {
+    "proc:dbo.usp_getordersbystatus": ["result_set_type_change"],
+    "proc:dbo.usp_archiveclosedorders": ["precision_overflow_risk"],
+    "proc:dbo.usp_runnightlyorderetl": ["precision_overflow_risk"],
+    "proc:dbo.usp_processorderbatch": ["precision_overflow_risk"]
+   },
+   "needs_review": [],
+   "path_kind": {},
+   "required_paths": [
+    {"nodes": ["column:dbo.orders.subtotal", "func:dbo.fn_getactiveordersbycustomer",
+               "ocol:dbo.fn_getactiveordersbycustomer.ordertotal", "proc:dbo.usp_runnightlyorderetl"], "kind": "schema"},
+    {"nodes": ["column:dbo.orders.subtotal", "proc:dbo.usp_getordersbystatus",
+               "ocol:dbo.usp_getordersbystatus.rs1.subtotal", "proc:dbo.usp_processorderbatch"], "kind": "call"}
+   ],
+   "forbidden": ["proc:dbo.usp_runnightlybatch"],
+   "forbidden_paths": [["view:dbo.vw_orderfinancials", "proc:dbo.usp_runnightlyorderetl"]]
+  },
+  {
+   "type": "DROP_COLUMN",
+   "target": "column:dbo.orders.orderdate",
+   "flags": [],
+   "blockers": {
+    "view:dbo.vw_orderfinancials": "SCHEMABINDING",
+    "constraint:dbo.df_orders_orderdate": "DEFAULT_CONSTRAINT",
+    "constraint:dbo.orders.ix_orders_customerid_orderdate": "INDEX"
+   },
+   "info": [],
+   "hops": {
+    "1": ["view:dbo.vw_orderfinancials", "func:dbo.fn_getactiveordersbycustomer", "func:dbo.fn_buildordersummary",
+          "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_archiveclosedorders"],
+    "2": ["proc:dbo.usp_runnightlyorderetl", "proc:dbo.usp_runnightlybatch"]
+   },
+   "severity": {
+    "proc:dbo.usp_refreshstatusranking": "hard",
+    "proc:dbo.usp_archiveclosedorders": "hard",
+    "proc:dbo.usp_runnightlybatch": "soft"
+   },
+   "flags_required": {
+    "proc:dbo.usp_archiveclosedorders": ["positional_count_mismatch"],
+    "proc:dbo.usp_runnightlybatch": ["caught_by_try"]
+   },
+   "needs_review": [],
+   "path_kind": {"proc:dbo.usp_runnightlybatch": "call"},
+   "required_paths": [
+    {"nodes": ["column:dbo.orders.orderdate", "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_runnightlybatch"],
+     "kind": "call"}
+   ],
+   "forbidden": ["proc:dbo.usp_processorderbatch", "proc:dbo.usp_writeauditentry"],
+   "forbidden_paths": []
+  }
+ ]
+}

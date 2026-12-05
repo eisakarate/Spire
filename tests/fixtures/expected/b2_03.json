@@ -1,0 +1,47 @@
+{
+ "file": "03_rename_status.sql",
+ "events": [
+  {
+   "type": "RENAME_COLUMN",
+   "target": "column:dbo.orders.status",
+   "flags": [],
+   "blockers": {},
+   "info": ["constraint:dbo.df_orders_status", "constraint:dbo.orders.ix_orders_customerid_orderdate"],
+   "hops": {
+    "1": ["trigger:dbo.trg_orders_statusaudit", "proc:dbo.usp_runnightlyorderetl", "func:dbo.fn_getactiveordersbycustomer",
+          "func:dbo.fn_buildordersummary", "proc:dbo.usp_getordersbystatus", "proc:dbo.usp_processorderbatch",
+          "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_archiveclosedorders"],
+    "2": ["proc:dbo.usp_runnightlybatch"]
+   },
+   "severity": {
+    "trigger:dbo.trg_orders_statusaudit": "hard",
+    "proc:dbo.usp_runnightlyorderetl": "hard",
+    "func:dbo.fn_getactiveordersbycustomer": "hard",
+    "func:dbo.fn_buildordersummary": "hard",
+    "proc:dbo.usp_getordersbystatus": "hard",
+    "proc:dbo.usp_processorderbatch": "hard",
+    "proc:dbo.usp_refreshstatusranking": "hard",
+    "proc:dbo.usp_archiveclosedorders": "hard",
+    "proc:dbo.usp_runnightlybatch": "soft"
+   },
+   "flags_required": {"proc:dbo.usp_runnightlybatch": ["caught_by_try"]},
+   "needs_review": [],
+   "path_kind": {"proc:dbo.usp_runnightlybatch": "call"},
+   "required_paths": [
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_processorderbatch", "proc:dbo.usp_runnightlybatch"], "kind": "call"},
+    {"nodes": ["column:dbo.orders.status", "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_runnightlybatch"], "kind": "call"}
+   ],
+   "forbidden": ["proc:dbo.usp_writeauditentry", "proc:dbo.usp_getcustomerstatusreport"],
+   "forbidden_paths": [],
+   "with_data_paths": {
+    "hops": {
+     "1": ["trigger:dbo.trg_orders_statusaudit", "proc:dbo.usp_runnightlyorderetl", "func:dbo.fn_getactiveordersbycustomer",
+           "func:dbo.fn_buildordersummary", "proc:dbo.usp_getordersbystatus", "proc:dbo.usp_processorderbatch",
+           "proc:dbo.usp_refreshstatusranking", "proc:dbo.usp_archiveclosedorders"],
+     "2": ["proc:dbo.usp_runnightlybatch", "proc:dbo.usp_getcustomerstatusreport"]
+    },
+    "path_kind": {"proc:dbo.usp_getcustomerstatusreport": "data"}
+   }
+  }
+ ]
+}

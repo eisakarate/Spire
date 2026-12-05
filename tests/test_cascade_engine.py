@@ -1,7 +1,9 @@
 """Cascade engine tests (PLAN.md §8.3-B).
 
 M4: ``TestGraphBuild`` (A) and ``TestRanking`` (B) — graph model, builder, HITS / Co-HITS, projection,
-snapshots. Groups C–H (scenario cascades, blockers) arrive with M5.
+snapshots. M5: ``TestScenarioCascade`` (C, data-driven from ``expected/b2_*.json``), ``TestAliasCascade`` (D),
+``TestCallChain`` (E), ``TestDataFlow`` (F), ``TestPositionalContracts`` (G), ``TestDecayScoring`` /
+``TestBlockers`` (H), plus the CLI.
 """
 
 from __future__ import annotations
@@ -317,3 +319,385 @@ class TestRanking:
         assert set(snap) == set(golden)
         for n, s in golden.items():
             assert snap[n] == pytest.approx(s, abs=1e-5), n
+
+
+# ============================================================================================================
+# M5 — Batch 2 events, blockers, cascade (groups C–H)
+# ============================================================================================================
+
+from functools import lru_cache  # noqa: E402
+
+from spire.graph.blockers import find_blockers  # noqa: E402
+from spire.graph.cascade import DATA_FACTOR, DECAY, blast_radius  # noqa: E402
+from spire.sql.batch2_extractor import MutationEvent  # noqa: E402
+from spire.sql.batch2_extractor import extract_events  # noqa: E402
+from spire.sql.batching import SqlSourceFile  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+EXPECTED = sorted((FIXTURES / "expected").glob("b2_*.json"))
+GET_REPORT = "proc:dbo.usp_getcustomerstatusreport"
+GET_BY_STATUS = "proc:dbo.usp_getordersbystatus"
+LIST_DIR = "proc:dbo.usp_listcustomerdirectory"
+CHAINS = FIXTURES / "batch1" / "06_procedure_chains.sql"
+
+
+def _line_of(path: Path, needle: str) -> int:
+    return next(i for i, ln in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if needle in ln)
+
+
+@pytest.fixture(scope="session")
+def radius(batch1_model, batch1_graph):
+    """``radius(file, index=0, **kw)`` → BlastRadius of the index-th event of a Batch 2 fixture."""
+    @lru_cache(maxsize=None)
+    def run(file: str, index: int = 0, data_paths: bool = False, max_hops: int = 4):
+        ev = extract_events(batch1_model, [FIXTURES / "batch2" / file]).events[index]
+        return blast_radius(batch1_graph, batch1_model, ev, data_paths=data_paths, max_hops=max_hops)
+    return run
+
+
+@pytest.fixture(scope="session")
+def inline_radius(batch1_model, batch1_graph):
+    def run(sql: str, index: int = 0, **kw):
+        ev = extract_events(batch1_model, [SqlSourceFile.from_text("inline.sql", sql)]).events[index]
+        return blast_radius(batch1_graph, batch1_model, ev, **kw)
+    return run
+
+
+def _scenarios():
+    for f in EXPECTED:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        for i, exp_ev in enumerate(data["events"]):
+            yield pytest.param(data["file"], i, exp_ev, id=f"{f.stem}[{i}]")
+
+
+def _has_subsequence(nodes, seq) -> bool:
+    it = iter(nodes)
+    return all(any(n == s for n in it) for s in seq)
+
+
+# --- C: scenario cascades (data-driven) -------------------------------------------------------------------
+class TestScenarioCascade:
+    def test_nine_events_in_fixtures(self):
+        assert sum(len(json.loads(f.read_text(encoding="utf-8"))["events"]) for f in EXPECTED) == 9
+
+    @pytest.mark.parametrize("file,index,want", list(_scenarios()))
+    def test_event(self, radius, file, index, want):
+        ev = radius(file, index).event
+        assert (ev.type, ev.target, sorted(ev.flags), ev.resolved) == (want["type"], want["target"],
+                                                                       sorted(want["flags"]), True)
+
+    @pytest.mark.parametrize("file,index,want", list(_scenarios()))
+    def test_blockers_and_info(self, radius, file, index, want):
+        br = radius(file, index)
+        assert {b.node_id: b.reason for b in br.blockers} == want["blockers"]
+        assert all(b.remediation_hint for b in br.blockers)
+        assert sorted(i.node_id for i in br.info) == sorted(want["info"])
+
+    @pytest.mark.parametrize("file,index,want", list(_scenarios()))
+    def test_hops(self, radius, file, index, want):
+        got = {str(h): sorted(ids) for h, ids in radius(file, index).hop_sets().items()}
+        assert got == {h: sorted(ids) for h, ids in want["hops"].items()}
+
+    @pytest.mark.parametrize("file,index,want", list(_scenarios()))
+    def test_severity_flags_review(self, radius, file, index, want):
+        br = radius(file, index)
+        assert {n: br.node(n).severity for n in want["severity"]} == want["severity"]
+        for n, flags in want["flags_required"].items():
+            assert set(flags) <= br.node(n).flags, (n, br.node(n).flags)
+        assert sorted(n for n, x in br.nodes.items() if x.needs_review) == sorted(want["needs_review"])
+        assert {n: br.node(n).path_kind for n in want["path_kind"]} == want["path_kind"]
+
+    @pytest.mark.parametrize("file,index,want", list(_scenarios()))
+    def test_paths(self, radius, file, index, want):
+        br = radius(file, index)
+        for rp in want["required_paths"]:
+            last = rp["nodes"][-1]
+            assert any(list(p.nodes) == rp["nodes"] and p.kind == rp["kind"] for p in br.node(last).paths), rp
+        for n in want["forbidden"]:
+            assert n not in br
+        all_paths = [p.nodes for x in br.nodes.values() for p in x.paths]
+        for fp in want["forbidden_paths"]:
+            assert not any(_has_subsequence(p, fp) for p in all_paths), fp
+        for prefix in want.get("forbidden_via_prefix", []):
+            assert not any(n.startswith(prefix) for p in all_paths for n in p), prefix
+        for x in br.nodes.values():   # every path starts at the target and ends at its node
+            assert all(p.nodes[0] == br.event.target and p.nodes[-1] == x.node_id for p in x.paths)
+
+    @pytest.mark.parametrize("file,index,want", [p for p in _scenarios() if "with_data_paths" in p.values[2]])
+    def test_data_paths_variant(self, radius, file, index, want):
+        br = radius(file, index, data_paths=True)
+        alt = want["with_data_paths"]
+        got = {str(h): sorted(ids) for h, ids in br.hop_sets().items()}
+        assert got == {h: sorted(ids) for h, ids in alt["hops"].items()}
+        assert {n: br.node(n).path_kind for n in alt["path_kind"]} == alt["path_kind"]
+
+    @pytest.mark.parametrize("file,index,want", [p for p in _scenarios() if "diff" in p.values[2]])
+    def test_redefinition_diff(self, radius, file, index, want):
+        diff = radius(file, index).event.diff
+        for key, sub in want["diff"].items():
+            assert diff[key] == {**diff[key], **sub}, key
+
+    def test_no_phantom_nodes_in_any_radius(self, radius, batch1_catalog):
+        known = batch1_catalog.node_ids()
+        for f in EXPECTED:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            for i in range(len(data["events"])):
+                br = radius(data["file"], i)
+                for x in br.nodes.values():
+                    assert x.node_id in known
+                    for p in x.paths:
+                        assert not any(n.split(":", 1)[1].split(".")[-1] in PHANTOMS for n in p.nodes)
+
+    def test_to_dict_shape(self, radius, batch1_graph):
+        d = radius("06_status_to_int.sql").to_dict(batch1_graph)
+        assert set(d) >= {"event", "target_authority", "blockers", "info", "hops", "edges"}
+        assert set(d["hops"]) == {"1", "2", "3+"}
+        assert [n["node_id"] for n in d["hops"]["2"]] == sorted(
+            (n["node_id"] for n in d["hops"]["2"]), key=lambda i: -next(x["impact"] for x in d["hops"]["2"]
+                                                                       if x["node_id"] == i))
+        node = next(n for n in d["hops"]["1"] if n["node_id"] == PROCESS)
+        assert {"o.Status"} <= {r["text"] for r in node["resolved_refs"]}
+        assert any(r["alias"] == "o" and r["binds_to"] == [ORDERS_STATUS] for r in node["resolved_refs"])
+        json.dumps(d)
+
+
+# --- D: alias cascade (b2_06) -----------------------------------------------------------------------------
+class TestAliasCascade:
+    def test_process_reached_through_alias_at_hop1(self, radius):
+        x = radius("06_status_to_int.sql").node(PROCESS)
+        assert x.hop == 1 and any(list(p.nodes) == [ORDERS_STATUS, PROCESS] for p in x.paths)
+        refs = {(r["alias"], r["text"]) for r in x.resolved_refs}
+        assert ("o", "o.Status") in refs                       # SELECT INTO / WHERE through alias o
+        assert any(r["clause"] == "set_target" for r in x.resolved_refs)   # UPDATE o SET o.Status
+
+    def test_refresh_through_synonym_and_cte_chain(self, radius):
+        x = radius("06_status_to_int.sql").node(REFRESH)
+        assert x.hop == 1 and x.severity == "hard"
+        line = _line_of(CHAINS, "WHERE ls.CurrentStatus <> 'Closed'")
+        assert x.evidence["literal_type_conflict"] == {line}
+        assert any(r["text"] == "ls.CurrentStatus" and r["line"] == line for r in x.resolved_refs)
+
+    def test_refresh_depends_on_the_synonym_rewrite(self, monkeypatch, fixtures_dir):
+        from spire.graph.builder import build_graph
+        from spire.sql.batch1_loader import load_batch1
+        from spire.sql.catalog import Catalog, Resolution
+
+        real = Catalog.resolve
+
+        def no_synonyms(self, name, _depth=0, _via=None):
+            if name.canonical in self.synonyms and not self.is_external(name):
+                return Resolution("unknown", name)
+            return real(self, name, _depth, _via)
+
+        monkeypatch.setattr(Catalog, "resolve", no_synonyms)
+        model = load_batch1(sorted((fixtures_dir / "batch1").glob("*.sql")))
+        sg = build_graph(model)
+        ev = extract_events(model, [fixtures_dir / "batch2" / "06_status_to_int.sql"]).events[0]
+        br = blast_radius(sg, model, ev)
+        assert REFRESH not in br and PROCESS in br
+
+
+# --- E: call chain ----------------------------------------------------------------------------------------
+class TestCallChain:
+    def test_callee_never_affected_by_callers(self, radius):
+        for f in EXPECTED:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            for i in range(len(data["events"])):
+                assert WRITE_AUDIT not in radius(data["file"], i)
+
+    def test_hard_callee_caught_by_try_is_soft(self, radius):
+        x = radius("03_rename_status.sql").node(NIGHTLY)
+        assert (x.severity, x.path_kind) == ("soft", "call") and "caught_by_try" in x.flags
+        assert x.causes == {"call_caught"}
+
+    def test_uncaught_hard_callee_is_hard(self, radius):
+        x = radius("01_drop_loyaltytier.sql").node(ARCHIVE)   # EXEC usp_ListCustomerDirectory outside TRY
+        assert x.severity == "hard" and "call" in x.causes
+
+    def test_soft_callee_only_through_contract_surfaces(self, radius):
+        assert NIGHTLY not in radius("04_schemabound_lock.sql", 0)       # nothing of processorderbatch derives
+        x = radius("06_status_to_int.sql").node(NIGHTLY)                  # from SubTotal; @LastStatus from Status
+        assert any("ocol:dbo.usp_processorderbatch.@laststatus" in p.nodes for p in x.paths)
+
+    @pytest.mark.parametrize("file,index", [("03_rename_status.sql", 0), ("04_schemabound_lock.sql", 1),
+                                            ("06_status_to_int.sql", 0)])
+    def test_nightly_batch_at_hop2(self, radius, file, index):
+        assert radius(file, index).node(NIGHTLY).hop == 2
+
+
+# --- F: data flow -----------------------------------------------------------------------------------------
+class TestDataFlow:
+    def test_temp_to_staging_to_reader(self, radius):
+        x = radius("06_status_to_int.sql").node(GET_REPORT)
+        p = next(p for p in x.paths if p.kind == "data")
+        assert p.nodes == (ORDERS_STATUS, PROCESS, "column:dbo.ordersummary.currentstatus", GET_REPORT)
+        assert x.hop == p.hop == 2          # the persisted column adds no hop
+
+    def test_data_decay(self, radius, batch1_graph):
+        x = radius("06_status_to_int.sql").node(GET_REPORT)
+        hub = batch1_graph.node(GET_REPORT)["hits_hub"]
+        assert x.impact == pytest.approx(DECAY * DATA_FACTOR * (0.5 + 0.5 * hub))
+
+    def test_hard_event_has_no_value_data_path(self, radius):
+        assert GET_REPORT not in radius("03_rename_status.sql")
+
+    def test_data_paths_add_only_stale_readers(self, radius):
+        base, wide = radius("03_rename_status.sql"), radius("03_rename_status.sql", data_paths=True)
+        assert set(wide.nodes) - set(base.nodes) == {GET_REPORT}
+        x = wide.node(GET_REPORT)
+        assert x.causes == {"stale_data"} and x.severity == "soft" and "data_path" in x.flags
+
+
+# --- G: positional contracts ------------------------------------------------------------------------------
+class TestPositionalContracts:
+    def test_drop_column_breaks_positional_insert(self, radius):
+        x = radius("04_schemabound_lock.sql", 1).node(ARCHIVE)
+        assert x.hop == 1 and x.severity == "hard"
+        assert x.evidence["positional_count_mismatch"] == {_line_of(CHAINS, "INSERT INTO dbo.OrderArchive")}
+
+    def test_wildcard_result_set_shape_change(self, radius):
+        br = radius("01_drop_loyaltytier.sql")
+        assert "result_set_shape_change" in br.node(LIST_DIR).flags
+        x = br.node(ARCHIVE)
+        assert x.hop == 3 and "insert_exec_count_mismatch" in x.flags
+        assert any(list(p.nodes[-3:]) == [LIST_DIR, "ocol:dbo.usp_listcustomerdirectory.rs1.loyaltytier", ARCHIVE]
+                   for p in x.paths)
+
+    def test_type_change_through_insert_exec_is_soft(self, radius):
+        x = radius("02_customercode_to_int.sql").node(ARCHIVE)
+        assert x.severity == "soft" and "implicit_conversion" in x.flags and x.path_kind == "call"
+
+    def test_add_column_breaks_positional_insert(self, inline_radius):
+        br = inline_radius("ALTER TABLE dbo.Orders ADD Region VARCHAR(10) NULL;")
+        assert br.event.type == "ADD_COLUMN" and br.event.target == "table:dbo.orders"
+        x = br.node(ARCHIVE)
+        assert x.severity == "hard" and "positional_count_mismatch" in x.flags
+        br = inline_radius("ALTER TABLE dbo.OrderArchive ADD Region VARCHAR(10) NULL;")
+        assert br.node(ARCHIVE).severity == "hard"
+
+    def test_add_column_wildcard_result_set(self, inline_radius):
+        sql = ("ALTER TABLE dbo.Customers ADD Region VARCHAR(10) NULL;")
+        br = inline_radius(sql)
+        assert "view:dbo.vw_customerdirectory" in br and br.node("view:dbo.vw_customerdirectory").severity == "soft"
+
+
+# --- H: decay scoring and blockers ------------------------------------------------------------------------
+def _chain_graph(n: int, hubs: list[float]) -> SpireGraph:
+    sg = SpireGraph()
+    sg.add_node("table:dbo.t", "table", name="dbo.t")
+    sg.add_node("column:dbo.t.c", "column", name="dbo.t.c", table="table:dbo.t", data_type="int")
+    sg.add_edge("table:dbo.t", "column:dbo.t.c", "has_column")
+    for i in range(1, n + 1):
+        sg.add_node(f"proc:dbo.p{i}", "proc", name=f"dbo.p{i}", hits_hub=hubs[i - 1])
+    sg.add_edge("column:dbo.t.c", "proc:dbo.p1", "reads", weight=0.6)
+    for i in range(1, n):
+        sg.add_edge(f"proc:dbo.p{i}", f"proc:dbo.p{i + 1}", "exec_by", in_try_catch=False)
+    return sg
+
+
+def _event(target: str, type_: str = "DROP_COLUMN") -> MutationEvent:
+    return MutationEvent("e", type_, target, "ALTER …", "x.sql", 1, 1)
+
+
+class TestDecayScoring:
+    def test_impact_formula_on_a_chain(self):
+        hubs = [0.0, 1.0, 0.5, 0.2, 0.9, 0.3]
+        sg = _chain_graph(6, hubs)
+        br = blast_radius(sg, SimpleNamespace(programs={}), _event("column:dbo.t.c"))
+        assert {f"proc:dbo.p{i}" for i in range(1, 5)} == set(br.nodes)        # max_hops = 4
+        for i in range(1, 5):
+            x = br.node(f"proc:dbo.p{i}")
+            assert x.hop == i and x.severity == "hard"
+            assert x.impact == pytest.approx(0.6 * DECAY ** (i - 1) * (0.5 + 0.5 * hubs[i - 1]))
+
+    def test_monotone_decay_and_max_hops(self):
+        sg = _chain_graph(6, [0.5] * 6)
+        br = blast_radius(sg, SimpleNamespace(programs={}), _event("column:dbo.t.c"), max_hops=6, decay=0.5)
+        impacts = [br.node(f"proc:dbo.p{i}").impact for i in range(1, 7)]
+        assert impacts == sorted(impacts, reverse=True) and len(set(impacts)) == 6
+        assert set(blast_radius(sg, SimpleNamespace(programs={}), _event("column:dbo.t.c"), max_hops=2).nodes) == {
+            "proc:dbo.p1", "proc:dbo.p2"}
+
+    def test_soft_event_stops_at_soft_nodes(self):
+        sg = _chain_graph(3, [0.0] * 3)
+        ev = _event("column:dbo.t.c", "TYPE_CHANGE")
+        ev.after = {"data_type": "bigint"}
+        br = blast_radius(sg, SimpleNamespace(programs={}), ev)
+        assert set(br.nodes) == {"proc:dbo.p1"} and br.node("proc:dbo.p1").severity == "soft"
+
+
+class TestBlockers:
+    def _blockers(self, batch1_model, batch1_graph, sql):
+        ev = extract_events(batch1_model, [SqlSourceFile.from_text("b.sql", sql)]).events[0]
+        bl, info = find_blockers(batch1_graph, ev)
+        return {(b.node_id, b.reason) for b in bl}, {i.node_id for i in info}
+
+    def test_drop_column_blocked_by_everything_on_it(self, batch1_model, batch1_graph):
+        bl, _ = self._blockers(batch1_model, batch1_graph, "ALTER TABLE dbo.Orders DROP COLUMN CustomerId")
+        assert bl == {("view:dbo.vw_orderfinancials", "SCHEMABINDING"),
+                      ("constraint:dbo.fk_orders_customers", "FOREIGN_KEY"),
+                      ("constraint:dbo.orders.ix_orders_customerid_orderdate", "INDEX"),
+                      ("constraint:dbo.ck_orders_discountcap", "CHECK_CONSTRAINT"),
+                      ("column:dbo.orders.netamount", "COMPUTED_COLUMN")}
+
+    def test_parent_side_of_fk_blocks(self, batch1_model, batch1_graph):
+        bl, _ = self._blockers(batch1_model, batch1_graph, "ALTER TABLE dbo.Customers ALTER COLUMN CustomerId BIGINT NOT NULL")
+        assert ("constraint:dbo.fk_orders_customers", "FOREIGN_KEY") in bl
+        assert ("constraint:dbo.pk_customers", "PRIMARY_KEY") in bl
+        assert ("func:dbo.fn_getcustomertierdiscount", "SCHEMABINDING") in bl
+
+    def test_index_include_blocks_alter_column(self, batch1_model, batch1_graph):
+        bl, _ = self._blockers(batch1_model, batch1_graph, "ALTER TABLE dbo.Orders ALTER COLUMN Status VARCHAR(40) NOT NULL")
+        assert ("constraint:dbo.orders.ix_orders_customerid_orderdate", "INDEX") in bl
+
+    def test_rename_only_blocked_by_schemabinding(self, batch1_model, batch1_graph):
+        bl, info = self._blockers(batch1_model, batch1_graph,
+                                  "EXEC sp_rename 'dbo.Orders.SubTotal', 'SubTotalAmount', 'COLUMN'")
+        assert bl == {("view:dbo.vw_orderfinancials", "SCHEMABINDING")}
+        assert info == {"constraint:dbo.df_orders_subtotal", "column:dbo.orders.netamount"}
+
+    def test_drop_table_blocked_by_fk_children_and_schemabinding(self, batch1_model, batch1_graph):
+        bl, _ = self._blockers(batch1_model, batch1_graph, "DROP TABLE dbo.Customers")
+        assert bl == {("constraint:dbo.fk_orders_customers", "FOREIGN_KEY"),
+                      ("func:dbo.fn_getcustomertierdiscount", "SCHEMABINDING")}
+
+    def test_drop_referenced_primary_key(self, batch1_model, batch1_graph):
+        bl, _ = self._blockers(batch1_model, batch1_graph, "ALTER TABLE dbo.Customers DROP CONSTRAINT PK_Customers")
+        assert bl == {("constraint:dbo.fk_orders_customers", "FOREIGN_KEY")}
+
+    def test_synonyms_never_block(self, radius):
+        for f in EXPECTED:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            for i in range(len(data["events"])):
+                assert not any(b.node_id.startswith("synonym:") for b in radius(data["file"], i).blockers)
+
+    def test_unresolved_target_has_no_radius(self, inline_radius):
+        br = inline_radius("ALTER TABLE dbo.Nope DROP COLUMN X")
+        assert not br.event.resolved and not br.nodes and not br.blockers and br.warnings
+
+
+# --- CLI --------------------------------------------------------------------------------------------------
+class TestCli:
+    def test_text_report(self, capsys, fixtures_dir):
+        from spire.__main__ import main
+
+        rc = main(["analyze", str(fixtures_dir / "batch1"), "--migration",
+                   str(fixtures_dir / "batch2" / "06_status_to_int.sql")])
+        out = capsys.readouterr().out
+        assert rc == 1   # blockers
+        assert "BLOCKERS" in out and "dbo.df_orders_status" in out and "Hop 2:" in out
+        assert "dbo.usp_runnightlybatch" in out and "caught_by_try" in out
+
+    def test_json_report(self, capsys, fixtures_dir):
+        from spire.__main__ import main
+
+        rc = main(["analyze", str(fixtures_dir / "batch1"), "-m", str(fixtures_dir / "batch2" / "00_full_migration.sql"),
+                   "--json"])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1 and len(data["events"]) == 9
+        assert [e["event"]["type"] for e in data["events"]][:3] == ["DROP_COLUMN", "TYPE_CHANGE", "RENAME_COLUMN"]
+
+    def test_missing_file(self, capsys):
+        from spire.__main__ import main
+
+        assert main(["analyze", "nope_dir", "-m", "nope.sql"]) == 2

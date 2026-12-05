@@ -1,0 +1,41 @@
+{
+ "file": "01_drop_loyaltytier.sql",
+ "events": [
+  {
+   "type": "DROP_COLUMN",
+   "target": "column:dbo.customers.loyaltytier",
+   "flags": [],
+   "blockers": {
+    "func:dbo.fn_getcustomertierdiscount": "SCHEMABINDING",
+    "constraint:dbo.df_customers_loyaltytier": "DEFAULT_CONSTRAINT"
+   },
+   "info": [],
+   "hops": {
+    "1": ["func:dbo.fn_getcustomertierdiscount", "view:dbo.vw_customerdirectory", "proc:dbo.usp_searchcustomers"],
+    "2": ["view:dbo.vw_orderfinancials", "column:dbo.orders.netamount", "constraint:dbo.ck_orders_discountcap",
+          "proc:dbo.usp_listcustomerdirectory"],
+    "3": ["proc:dbo.usp_runnightlyorderetl", "proc:dbo.usp_archiveclosedorders"]
+   },
+   "severity": {
+    "func:dbo.fn_getcustomertierdiscount": "hard",
+    "view:dbo.vw_customerdirectory": "hard",
+    "proc:dbo.usp_searchcustomers": "soft",
+    "proc:dbo.usp_listcustomerdirectory": "hard",
+    "proc:dbo.usp_archiveclosedorders": "hard"
+   },
+   "flags_required": {
+    "view:dbo.vw_customerdirectory": ["select_star_refresh"],
+    "proc:dbo.usp_listcustomerdirectory": ["result_set_shape_change"],
+    "proc:dbo.usp_archiveclosedorders": ["insert_exec_count_mismatch"]
+   },
+   "needs_review": ["proc:dbo.usp_searchcustomers"],
+   "path_kind": {},
+   "required_paths": [
+    {"nodes": ["column:dbo.customers.loyaltytier", "func:dbo.fn_getcustomertierdiscount",
+               "view:dbo.vw_orderfinancials", "proc:dbo.usp_runnightlyorderetl"], "kind": "schema"}
+   ],
+   "forbidden": ["proc:dbo.usp_getcustomerstatusreport"],
+   "forbidden_paths": []
+  }
+ ]
+}

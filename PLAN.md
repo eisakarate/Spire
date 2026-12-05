@@ -281,6 +281,9 @@ The core read/write relation is bipartite (entity ↔ program). `invokes` and `e
 ### 4.4 Mutation events (Batch 2)
 `MutationEvent{id, type, target, before, after, statement, source_file, start_line, resolved, flags}`. Types:
 - `DROP_COLUMN`, `TYPE_CHANGE`, `NULLABILITY_TIGHTENED`, `RENAME_COLUMN`, `RENAME_TABLE`, `DROP_CONSTRAINT`, `DROP_TABLE`, `ADD_COLUMN` (affects positional INSERT and wildcard result sets), `OBJECT_REDEFINED` (an `ALTER PROCEDURE/VIEW/FUNCTION` lineage diff that includes **signature/result-set contract diffs**).
+- `DROP_OBJECT` (`DROP VIEW/PROCEDURE/FUNCTION/TRIGGER`; added in M5): every consumer of the object is affected object-level.
+- `NULLABILITY_TIGHTENED` carries the flag `data_validation_required`. The same type with nullability relaxed (explicitly, or implicitly as below) is a `TYPE_CHANGE` with `nullability_relaxed`.
+- Rolling catalog flags: `target_renamed_earlier` (the statement names a column an earlier `sp_rename` renamed away) and `target_dropped_earlier`.
 
 `TYPE_CHANGE` flags:
 - `widening` / `narrowing`
@@ -384,12 +387,19 @@ BFS from the event target over provider→consumer edges.
   | `fk` (constraint events) | schema |
   | `writes→fires`, and whole-table stale-data paths | data; only with `data_paths=true` |
 
+  The data path runs through the writer: `[column, writer program, persisted column, reader]`. It is followed by default only for value-changing events (TYPE_CHANGE, NULLABILITY_TIGHTENED). For DROP/RENAME the values don't change, the writer just fails; that is the stale-data path. M5 interprets stale data as the readers of the **columns a hard program writes**, not of the whole table (otherwise every reader of `dbo.orders` would join b2_03).
+
 - **Hop counting**: each program, computed column or constraint reached adds one hop. Ocols, persisted columns reached through `derives`, synonyms and structural steps add none. A node keeps its minimum hop plus all its paths.
 - **Propagation mode per node**:
   - **object-level** when the node's severity is hard: every consumer of it is affected, including all callers through `exec_by`.
   - **column-precise** when soft: continue only along ocols, persisted columns and **contract surfaces** (result-set columns, output params, variables passed as args) that `derive` from an affected column.
 
   Hard events (DROP_*, RENAME_*) make every directly referencing node hard. A soft event (TYPE_CHANGE, NULLABILITY) can still make a node hard through `literal_type_conflict`, a positional count mismatch, and similar.
+- **Output parameters and result sets of a hard proc** reach its callers with call semantics: they are only consumed when the call succeeds. A caller that reads `@LastStatus` from a hard callee inside TRY/CATCH is therefore soft (`caught_by_try`), not object-level hard.
+- **Type contacts** (M5): lineage records every comparison and assignment of a column value (`Comparison{left, right, op}`): predicates, `UPDATE/MERGE SET`, `INSERT … VALUES`, `SELECT/SET @v = col`, and TVF arguments. The cascade checks them against the new type:
+  - `literal_type_conflict`: a *direct* column whose type follows the source, compared with or assigned a literal that won't convert. Declared `#temp`/`@table` columns and variables keep their own types, so `IF @last = 'Shipped'` is not a conflict.
+  - `param_type_conflict`: the column against a variable or parameter of another type family, or a shorter string. This includes EXEC, UDF and TVF arguments.
+  - `implicit_conversion` / `precision_overflow_risk`: values written into catalog columns or declared locals of another family, or of a narrower type.
 - **Call-chain direction**: impact flows **callee → caller only**. A caller's breakage never affects the procs it calls; `usp_writeauditentry` is asserted *not* to be in the radius.
 - `impact(n) = max over paths Π(edge.weight) · decay^(hop-1) · (0.5 + 0.5·hits_hub(n))`. Defaults: decay 0.6, max_hops 4. A data path adds ×0.8.
 - **Heuristic severity**:
@@ -412,6 +422,8 @@ BFS from the event target over provider→consumer edges.
 | TYPE_CHANGE / NULLABILITY_TIGHTENED | same as DROP_COLUMN |
 | RENAME_COLUMN / RENAME_TABLE | `schema_bound` dependents only; constraints, indexes and computed columns auto-adjust and are listed as **info** |
 | DROP_TABLE | `schema_bound` dependents, incoming FKs |
+| DROP_CONSTRAINT (PK/UNIQUE) | FKs referencing the key columns (added in M5) |
+| DROP_OBJECT | `schema_bound` dependents (added in M5) |
 
 Synonyms never block; they bind late. Each blocker is `{node_id, reason, remediation_hint}`. These behaviours are validated by the optional SQL Server oracle suite (§8.3-E).
 
@@ -454,7 +466,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [ ] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -467,6 +479,18 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-04 **M5 done.** `sql/batch2_extractor.py`, `sql/sqltypes.py` (new), `graph/blockers.py`, `graph/cascade.py`, `spire/__main__.py` (`python -m spire analyze <batch1…> --migration <batch2…> [--json] [--data-paths]`; exit 1 when any blocker). Hand-authored `expected/b2_01…b2_06.json` cover the 9 events of §8.2. `tests/test_cascade_engine.py` groups C–H plus the CLI; `tests/test_tsql_parser.py` group M, `TestTypeContacts` and `TestSqlTypes`. `pytest`: 501 passed.
+  - **All 9 §8.2 events match the hand-authored tables** (blockers, info, exact hop sets, severities, required flags, path kinds, required and forbidden paths). Nothing was relaxed.
+  - **Lineage:** `StatementLineage.comparisons` (see §5.1 *Type contacts*). `LocalRelation.inferred` marks `SELECT … INTO` relations, whose column types follow their source. No graph change: still 118 nodes and 329 edges, and the HITS golden file is unchanged.
+  - **Extractor:**
+    - Events are found from the sqlglot AST (`AlterColumn.allow_null` absent means nullability was omitted). sp_rename is read from positional or named arguments.
+    - Redefinitions are analysed with a fresh `Analyzer` on a copy of the Batch 1 catalog where only that program is replaced. The diff covers reads, writes, flags, calls, signature, result sets and output columns.
+    - Event ids are `<file stem>:<line>[.<part>]`.
+  - **Cascade mechanics:**
+    - Severity is re-checked once every affected value is known, and a node upgraded to hard is expanded again, object-level.
+    - Ocols only enter the affected set when a provider is affected. Their new type is tracked only through a single direct derivation (not for multi-TVF `@Result` columns or output parameters, which have declared types).
+    - `DROP_CONSTRAINT FK`: hop 1 is the programs comparing child and parent key columns (`fk_join_unenforced`). `DEFAULT`/`CHECK`: the inserting writers.
+  - **Full migration (`00_full_migration.sql`):** the last event (`Status → INT`) carries `target_renamed_earlier`, because event 3 renamed `Status` to `OrderStatus` earlier in the same script. The per-file scenarios analyse it on its own.
 - 2026-12-04 **M4 done.** `graph/model.py`, `builder.py`, `ranking.py`, `projection.py`, `snapshot.py`; `tests/test_cascade_engine.py` groups A–B; generated golden `expected/hits_scores.json`. `pytest`: 359 passed.
   - **Graph:** 118 nodes (7 tables, 37 columns, 20 constraints, 2 synonyms, 3 funcs, 2 views, 1 trigger, 10 procs, 36 ocols) and 329 edges. No build warnings and no unresolved refs. Node ids are exactly the catalog ids plus ocols.
   - **`SpireGraph`** wraps `nx.MultiDiGraph` with edge key = kind. Re-adding an edge merges its attributes (sets unioned, weight = max), so there is one `reads` edge per (ref, program) carrying all lines and clauses. `add_edge` raises on an unknown node, which enforces the no-phantom rule.

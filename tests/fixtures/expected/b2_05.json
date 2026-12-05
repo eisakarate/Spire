@@ -1,0 +1,68 @@
+{
+ "file": "05_misc.sql",
+ "events": [
+  {
+   "type": "NULLABILITY_TIGHTENED",
+   "target": "column:dbo.customers.email",
+   "flags": ["data_validation_required"],
+   "blockers": {},
+   "info": [],
+   "hops": {
+    "1": ["proc:dbo.usp_searchcustomers", "view:dbo.vw_customerdirectory"],
+    "2": ["proc:dbo.usp_listcustomerdirectory"],
+    "3": ["proc:dbo.usp_archiveclosedorders"]
+   },
+   "severity": {
+    "proc:dbo.usp_searchcustomers": "soft",
+    "view:dbo.vw_customerdirectory": "soft",
+    "proc:dbo.usp_listcustomerdirectory": "soft",
+    "proc:dbo.usp_archiveclosedorders": "soft"
+   },
+   "flags_required": {},
+   "needs_review": ["proc:dbo.usp_searchcustomers"],
+   "path_kind": {},
+   "required_paths": [],
+   "forbidden": [],
+   "forbidden_paths": []
+  },
+  {
+   "type": "DROP_CONSTRAINT",
+   "target": "constraint:dbo.fk_orders_customers",
+   "flags": [],
+   "blockers": {},
+   "info": [],
+   "hops": {"1": ["func:dbo.fn_getactiveordersbycustomer", "proc:dbo.usp_getcustomerstatusreport"]},
+   "severity": {"func:dbo.fn_getactiveordersbycustomer": "soft", "proc:dbo.usp_getcustomerstatusreport": "soft"},
+   "flags_required": {
+    "func:dbo.fn_getactiveordersbycustomer": ["fk_join_unenforced"],
+    "proc:dbo.usp_getcustomerstatusreport": ["fk_join_unenforced"]
+   },
+   "needs_review": [],
+   "path_kind": {},
+   "required_paths": [],
+   "forbidden": [],
+   "forbidden_paths": []
+  },
+  {
+   "type": "OBJECT_REDEFINED",
+   "target": "proc:dbo.usp_searchcustomers",
+   "flags": ["result_sets_changed", "signature_changed"],
+   "blockers": {},
+   "info": [],
+   "hops": {},
+   "severity": {},
+   "flags_required": {},
+   "needs_review": [],
+   "path_kind": {},
+   "required_paths": [],
+   "forbidden": [],
+   "forbidden_paths": [],
+   "diff": {
+    "reads": {"added": ["column:dbo.customers.createdat"], "removed": []},
+    "flags": {"added": [], "removed": ["has_dynamic_sql"]},
+    "signature": {"added": [], "removed": ["@sortcolumn"], "changed": [], "added_required": []},
+    "result_sets": {"before": [], "after": [["customerid", "fullname", "email", "createdat"]], "changed": true}
+   }
+  }
+ ]
+}

@@ -5,7 +5,8 @@ parser relies on — both the ones handled natively and the ones that need Spire
 upgrade that changes any of these shapes fails here first, before lineage silently degrades.
 
 M1: ``TestGoSplitting``, ``TestIdentifiers``, ``TestBatchHeader``, ``TestFlags`` (batching.py, identifiers.py,
-lexer.py, flags.py). Groups C–M (catalog, alias resolution, ...) are added from M2 onward.
+lexer.py, flags.py). Groups C–M (catalog, alias resolution, ...) are added from M2 onward; M5 adds group M
+(``TestBatch2Extractor``), ``TestTypeContacts`` (comparisons / assignments in lineage) and ``TestSqlTypes``.
 """
 
 from __future__ import annotations
@@ -1292,3 +1293,203 @@ class TestLocalRelationsAndVariables:
         assert d.placeholders == 1 and d.parsed and d.line == 41
         assert {"dynamic", "dynamic_unresolved"} <= pl.object_reads()["table:dbo.customers"].via
         assert pl.reads()["column:dbo.customers.fullname"].clauses >= {"select", "where"}
+
+
+# ============================================================================================================
+# M5 — Batch 2 extractor (group M), type contacts, SQL types
+# ============================================================================================================
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from spire.sql import sqltypes  # noqa: E402
+from spire.sql.batch2_extractor import extract_events  # noqa: E402
+
+B2 = Path(__file__).parent / "fixtures" / "batch2"
+
+
+def _events(model, sql: str):
+    return extract_events(model, [SqlSourceFile.from_text("m.sql", sql)])
+
+
+class TestBatch2Extractor:
+    @pytest.mark.parametrize("name", ["b2_01", "b2_02", "b2_03", "b2_04", "b2_05", "b2_06"])
+    def test_fixture_events(self, batch1_model, fixtures_dir, name):
+        want = json.loads((fixtures_dir / "expected" / f"{name}.json").read_text(encoding="utf-8"))
+        res = extract_events(batch1_model, [B2 / want["file"]])
+        assert [(e.type, e.target, sorted(e.flags)) for e in res.events] == [
+            (w["type"], w["target"], sorted(w["flags"])) for w in want["events"]]
+        assert all(e.resolved for e in res.events) and not res.warnings
+
+    def test_full_migration(self, batch1_model):
+        res = extract_events(batch1_model, [B2 / "00_full_migration.sql"])
+        assert [e.type for e in res.events] == [
+            "DROP_COLUMN", "TYPE_CHANGE", "RENAME_COLUMN", "TYPE_CHANGE", "DROP_COLUMN", "NULLABILITY_TIGHTENED",
+            "DROP_CONSTRAINT", "OBJECT_REDEFINED", "TYPE_CHANGE"]
+        assert len({e.id for e in res.events}) == 9 and [e.index for e in res.events] == list(range(9))
+        # Status was renamed to OrderStatus earlier in the same migration
+        assert "target_renamed_earlier" in res.events[-1].flags
+
+    def test_lines_are_file_absolute(self, batch1_model):
+        evs = extract_events(batch1_model, [B2 / "04_schemabound_lock.sql"]).events
+        assert [(e.start_line, e.source_file) for e in evs] == [(1, "04_schemabound_lock.sql"),
+                                                                (3, "04_schemabound_lock.sql")]
+        assert evs[0].statement == "ALTER TABLE dbo.Orders ALTER COLUMN SubTotal DECIMAL(18,2) NOT NULL;"
+
+    def test_type_change_details(self, batch1_model):
+        ev = extract_events(batch1_model, [B2 / "06_status_to_int.sql"]).events[0]
+        assert ev.before["data_type"] == "varchar(20)" and ev.before["nullable"] is False
+        assert ev.after == {"table": "table:dbo.orders", "column": "status", "data_type": "int", "nullable": True}
+
+    @pytest.mark.parametrize("sql,type_,flags", [
+        ("ALTER TABLE dbo.Orders ALTER COLUMN Status VARCHAR(10) NOT NULL", "TYPE_CHANGE",
+         ["data_conversion_risk", "narrowing"]),
+        ("ALTER TABLE dbo.Orders ALTER COLUMN Status VARCHAR(40) NOT NULL", "TYPE_CHANGE", ["widening"]),
+        ("ALTER TABLE dbo.Orders ALTER COLUMN Status VARCHAR(20) NULL", "TYPE_CHANGE", ["nullability_relaxed"]),
+        ("ALTER TABLE dbo.Orders ALTER COLUMN Status VARCHAR(20)", "TYPE_CHANGE",
+         ["implicit_nullability_change", "nullability_relaxed"]),
+        ("ALTER TABLE dbo.Customers ALTER COLUMN Email VARCHAR(200) NOT NULL", "NULLABILITY_TIGHTENED",
+         ["data_validation_required"]),
+        ("ALTER TABLE dbo.Customers ALTER COLUMN Email VARCHAR(300) NOT NULL", "TYPE_CHANGE",
+         ["data_validation_required", "widening"]),
+        ("ALTER TABLE dbo.Orders ADD Region VARCHAR(10) NULL", "ADD_COLUMN", []),
+        ("DROP TABLE dbo.Shipments", "DROP_TABLE", []),
+        ("DROP PROCEDURE dbo.usp_WriteAuditEntry", "DROP_OBJECT", []),
+        ("ALTER TABLE dbo.Orders DROP CONSTRAINT IX_Orders_CustomerId_OrderDate", "DROP_CONSTRAINT", []),
+    ])
+    def test_statement_kinds(self, batch1_model, sql, type_, flags):
+        ev = _events(batch1_model, sql).events[0]
+        assert (ev.type, sorted(ev.flags), ev.resolved) == (type_, flags, True)
+
+    @pytest.mark.parametrize("sql", [
+        "EXEC sp_rename N'[dbo].[Orders].[Status]', N'OrderStatus', N'COLUMN'",
+        "EXEC sp_rename 'Orders.Status', 'OrderStatus', 'column'",
+        "EXECUTE sp_rename @objname = N'dbo.Orders.Status', @newname = N'OrderStatus', @objtype = N'COLUMN'",
+        "EXEC sp_rename @newname = 'OrderStatus', @objname = 'SpireSales.dbo.Orders.Status', @objtype = 'COLUMN'",
+    ])
+    def test_sp_rename_column_variants(self, batch1_model, sql):
+        ev = _events(batch1_model, sql).events[0]
+        assert (ev.type, ev.target, ev.after) == ("RENAME_COLUMN", "column:dbo.orders.status", {"column": "orderstatus"})
+
+    def test_sp_rename_table_and_index(self, batch1_model):
+        res = _events(batch1_model, "EXEC sp_rename 'dbo.Orders', 'SalesOrders'\nGO\n"
+                                    "EXEC sp_rename N'dbo.Orders.IX_Orders_CustomerId_OrderDate', N'IX_x', N'INDEX'")
+        assert [(e.type, e.target) for e in res.events] == [("RENAME_TABLE", "table:dbo.orders")]
+        assert any("INDEX" in w for w in res.warnings)
+
+    def test_rolling_catalog(self, batch1_model):
+        res = _events(batch1_model, "EXEC sp_rename 'dbo.Orders', 'SalesOrders';\nGO\n"
+                                    "EXEC sp_rename 'dbo.SalesOrders.Status', 'OrderStatus', 'COLUMN';\nGO\n"
+                                    "ALTER TABLE dbo.SalesOrders ALTER COLUMN OrderStatus INT NOT NULL;\nGO\n"
+                                    "ALTER TABLE dbo.SalesOrders DROP COLUMN OrderStatus;")
+        assert [(e.type, e.target) for e in res.events] == [
+            ("RENAME_TABLE", "table:dbo.orders"), ("RENAME_COLUMN", "column:dbo.orders.status"),
+            ("TYPE_CHANGE", "column:dbo.orders.status"), ("DROP_COLUMN", "column:dbo.orders.status")]
+        assert all(e.resolved for e in res.events) and not any("renamed" in f for e in res.events for f in e.flags)
+
+    def test_synonym_alter_table_target(self, batch1_model):
+        res = _events(batch1_model, "ALTER TABLE dbo.syn_Orders DROP COLUMN SubTotal, OrderDate")
+        assert [(e.type, e.target, e.via_synonym) for e in res.events] == [
+            ("DROP_COLUMN", "column:dbo.orders.subtotal", "synonym:dbo.syn_orders"),
+            ("DROP_COLUMN", "column:dbo.orders.orderdate", "synonym:dbo.syn_orders")]
+        assert len({e.id for e in res.events}) == 2
+        ev = _events(batch1_model, "ALTER TABLE dbo.syn_RemoteOrders DROP COLUMN Status").events[0]
+        assert not ev.resolved
+
+    def test_unresolved_targets(self, batch1_model):
+        res = _events(batch1_model, "ALTER TABLE dbo.Nope DROP COLUMN X\nGO\n"
+                                    "ALTER TABLE dbo.Orders ALTER COLUMN Nope INT\nGO\n"
+                                    "ALTER TABLE dbo.Orders DROP CONSTRAINT DF_Nope")
+        assert [e.resolved for e in res.events] == [False, False, False]
+
+    def test_redefinition_contract_diff(self, batch1_model):
+        ev = _events(batch1_model, "ALTER PROCEDURE dbo.usp_GetOrdersByStatus @Status VARCHAR(20), @Limit INT AS\n"
+                                   "    SELECT o.OrderId, o.Status FROM dbo.Orders AS o WHERE o.Status = @Status;").events[0]
+        assert (ev.type, ev.target) == ("OBJECT_REDEFINED", "proc:dbo.usp_getordersbystatus")
+        d = ev.diff
+        assert d["signature"] == {"added": ["@limit"], "removed": [], "changed": [], "added_required": ["@limit"]}
+        assert d["result_sets"]["after"] == [["orderid", "status"]] and d["result_sets"]["changed"]
+        assert d["reads"]["removed"] == ["column:dbo.orders.customerid", "column:dbo.orders.subtotal"]
+        assert set(ev.flags) == {"signature_changed", "result_sets_changed"}
+
+    def test_redefinition_radius(self, batch1_model, batch1_graph):
+        from spire.graph.cascade import blast_radius
+
+        ev = _events(batch1_model, "ALTER PROCEDURE dbo.usp_GetOrdersByStatus @Status VARCHAR(20) AS\n"
+                                   "    SELECT o.OrderId, o.Status FROM dbo.Orders AS o WHERE o.Status = @Status;").events[0]
+        br = blast_radius(batch1_graph, batch1_model, ev)
+        x = br.node("proc:dbo.usp_processorderbatch")   # INSERT INTO #Batch EXEC …: 4 columns → 2
+        assert x.severity == "hard" and "insert_exec_count_mismatch" in x.flags
+        assert "proc:dbo.usp_runnightlybatch" in br   # a hard callee inside TRY
+        assert br.node("proc:dbo.usp_runnightlybatch").severity == "soft"
+
+    def test_new_object_and_data_statements_are_not_events(self, batch1_model):
+        res = _events(batch1_model, "CREATE PROCEDURE dbo.usp_New AS SELECT 1;\nGO\n"
+                                    "UPDATE dbo.Orders SET Status = 'Open';\nGO\nCREATE TABLE dbo.T2 (a INT);")
+        assert res.events == [] and len(res.warnings) == 3
+
+
+class TestTypeContacts:
+    def _cmp(self, model, pid):
+        return [(c.op, c.left.kind, c.left.text, c.right.kind, c.right.text, c.line)
+                for c in model.programs[pid].comparisons]
+
+    def test_literal_through_cte_alias_chain(self, batch1_model):
+        c = next(c for c in batch1_model.programs["proc:dbo.usp_refreshstatusranking"].comparisons
+                 if c.right.kind == "literal" and c.right.text == "Closed")
+        assert c.left.refs == {"column:dbo.orders.status"} and c.left.direct and c.op == "<>" and c.line == 72
+
+    def test_set_assignment_and_parameter(self, batch1_model):
+        got = self._cmp(batch1_model, "proc:dbo.usp_processorderbatch")
+        assert ("set", "column", "o.Status", "literal", "Shipped", 41) in got
+        assert ("=", "column", "o.Status", "variable", "@status", 44) in got
+        assert ("assign", "variable", "@laststatus", "column", "t.Status", 47) in got
+
+    def test_tvf_argument_contact(self, batch1_model):
+        c = next(c for c in batch1_model.programs["proc:dbo.usp_runnightlyorderetl"].comparisons if c.op == "arg")
+        assert c.left.kind == "parameter" and c.left.data_type == "varchar(20)"
+        assert c.right.refs == {"column:dbo.customers.customercode"} and c.clause == "apply_arg"
+
+    def test_insert_values_and_in_list(self, batch1_analyzer):
+        st = batch1_analyzer.analyze_sql(
+            "INSERT INTO dbo.Orders (CustomerId, Status, SubTotal) VALUES (1, 'Open', 0);\n"
+            "SELECT o.OrderId FROM dbo.Orders o WHERE o.Status IN ('Open', 'Closed') AND o.CustomerId > 3;")
+        vals = [(c.left.refs, c.right.text) for c in st[0].comparisons]
+        assert (frozenset({"column:dbo.orders.status"}), "Open") in vals and len(vals) == 3
+        ins = [(c.op, c.right.text) for c in st[1].comparisons]
+        assert ins == [("in", "Open"), ("in", "Closed"), (">", "3")]
+
+    def test_variable_compare_is_not_a_column(self, batch1_model):
+        c = next(c for c in batch1_model.programs["proc:dbo.usp_runnightlybatch"].comparisons)
+        assert c.left.kind == "variable" and c.left.refs == {"ocol:dbo.usp_processorderbatch.@laststatus"}
+
+    def test_select_into_relation_is_inferred(self, batch1_model):
+        locs = batch1_model.programs["proc:dbo.usp_processorderbatch"].locals
+        assert locs["#temporders"].inferred and not locs["#batch"].inferred
+
+
+class TestSqlTypes:
+    @pytest.mark.parametrize("old,new,want", [
+        ("varchar(20)", "int", "family_change"), ("decimal(12,2)", "decimal(18,2)", "widening"),
+        ("decimal(18,2)", "decimal(12,2)", "narrowing"), ("varchar(20)", "varchar(10)", "narrowing"),
+        ("varchar(20)", "varchar(max)", "widening"), ("int", "bigint", "widening"), ("int", "int", "same"),
+        ("bigint", "int", "narrowing"), ("int", "decimal(5,2)", "narrowing"), ("datetime2(0)", "date", "narrowing"),
+        ("nvarchar(100)", "varchar(100)", "widening"), (None, "int", "unknown"),
+    ])
+    def test_compare(self, old, new, want):
+        assert sqltypes.compare(old, new) == want
+
+    @pytest.mark.parametrize("value,is_string,target,ok", [
+        ("Shipped", True, "int", False), ("", True, "int", True), ("42", True, "int", True),
+        ("4.2", True, "decimal(5,2)", True), ("x", True, "decimal(5,2)", False), ("3", False, "int", True),
+        ("2024-01-31", True, "datetime2(0)", True), ("soon", True, "date", False), ("1", False, "varchar(5)", True),
+        ("abc", True, "varchar(2)", True),
+    ])
+    def test_literal_converts(self, value, is_string, target, ok):
+        assert sqltypes.literal_converts(value, is_string, target) is ok
+
+    def test_conflicts_and_narrower(self):
+        assert sqltypes.conflicts("int", "varchar(20)") and not sqltypes.conflicts("int", "bigint")
+        assert sqltypes.conflicts("varchar(40)", "varchar(20)") and not sqltypes.conflicts("varchar(20)", "nvarchar(40)")
+        assert sqltypes.narrower("decimal(12,2)", "decimal(18,2)") and not sqltypes.narrower("decimal(18,2)", "int")
+        assert sqltypes.narrower("varchar(20)", "varchar(max)") and sqltypes.narrower("int", "float")

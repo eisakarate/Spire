@@ -54,6 +54,7 @@ class LocalRelation:
     kind: str                           # temp | global_temp | table_var | return_table
     columns: dict[str, LocalColumn] = field(default_factory=dict)
     line: int | None = None
+    inferred: bool = False              # SELECT … INTO: column types follow the source (not declared)
 
     def binding_columns(self) -> dict[str, ColumnBinding]:
         return {c.name: ColumnBinding(frozenset(c.derives), "direct", c.data_type, f"{self.key}.{c.name}")

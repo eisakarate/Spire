@@ -1,0 +1,38 @@
+{
+ "file": "02_customercode_to_int.sql",
+ "events": [
+  {
+   "type": "TYPE_CHANGE",
+   "target": "column:dbo.customers.customercode",
+   "flags": ["data_conversion_risk", "family_change"],
+   "blockers": {},
+   "info": [],
+   "hops": {
+    "1": ["func:dbo.fn_getactiveordersbycustomer", "proc:dbo.usp_runnightlyorderetl", "view:dbo.vw_customerdirectory",
+          "proc:dbo.usp_searchcustomers"],
+    "2": ["proc:dbo.usp_listcustomerdirectory"],
+    "3": ["proc:dbo.usp_archiveclosedorders"]
+   },
+   "severity": {
+    "func:dbo.fn_getactiveordersbycustomer": "soft",
+    "proc:dbo.usp_runnightlyorderetl": "soft",
+    "view:dbo.vw_customerdirectory": "soft",
+    "proc:dbo.usp_searchcustomers": "soft",
+    "proc:dbo.usp_listcustomerdirectory": "soft",
+    "proc:dbo.usp_archiveclosedorders": "soft"
+   },
+   "flags_required": {
+    "func:dbo.fn_getactiveordersbycustomer": ["param_type_conflict"],
+    "proc:dbo.usp_runnightlyorderetl": ["param_type_conflict", "implicit_conversion"],
+    "proc:dbo.usp_listcustomerdirectory": ["result_set_type_change"],
+    "proc:dbo.usp_archiveclosedorders": ["implicit_conversion"]
+   },
+   "needs_review": ["proc:dbo.usp_searchcustomers"],
+   "path_kind": {},
+   "required_paths": [],
+   "forbidden": [],
+   "forbidden_paths": [],
+   "forbidden_via_prefix": ["ocol:dbo.fn_getactiveordersbycustomer."]
+  }
+ ]
+}
