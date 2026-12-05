@@ -466,7 +466,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [ ] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [ ] M7 · [ ] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**
 - 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
@@ -479,6 +479,11 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-04 **M6 done.** `vector/embedder.py` (`OllamaEmbedder` over `OllamaClient.embed`, `search_document:`/`search_query:` prefixes, dimension check; `chunk_definition` splits on statement boundaries to ≤ `embed.chunk_tokens`), `vector/fake.py` (`HashEmbedder`, deterministic feature hashing; `SPIRE_FAKE_SERVICES`), `vector/qdrant_store.py` (`QdrantStore`: collection + payload indexes, §9.6 dimension guard raising `DimensionMismatch` and never recreating; §4.5 payloads built from the ranked graph; idempotent uuid5 upsert with stale-point removal; `workspace` isolation; exact / semantic / lexical / hybrid search; `pending_embeddings` + `backfill` for degraded mode). Decisions:
+  - Points cover the 16 programs **plus 7 tables and 2 synonyms** (25 in all) so exact search can return a synonym's target. §8.3-C's "20 program points" was a miscount: 3 + 2 + 10 + 1 = 16, and no fixture definition needs a second chunk at 1,500 tokens.
+  - `reads_tables` lists tables whose values a program consumes: a DML target whose columns are only used to match rows (JOIN/WHERE keys of `UPDATE … FROM`) counts as a write, not a read. This is why `reads_tables ∋ dbo.ordersummary` → {usp_getcustomerstatusreport} only.
+  - Pending points get a placeholder unit vector; semantic queries filter on `embed_status = indexed`. Each chunk's text is kept in the payload (`text`) for the lexical fallback and the backfill.
+  - Group B (`integration`) needs both `qdrant-local` and Ollama; it indexes into a throwaway `spire_objects_it_*` collection and deletes it. `pytest`: 542 passed; `-m integration` on `test_hybrid_auditor.py`: 4 passed.
 - 2026-12-04 **M5 done.** `sql/batch2_extractor.py`, `sql/sqltypes.py` (new), `graph/blockers.py`, `graph/cascade.py`, `spire/__main__.py` (`python -m spire analyze <batch1…> --migration <batch2…> [--json] [--data-paths]`; exit 1 when any blocker). Hand-authored `expected/b2_01…b2_06.json` cover the 9 events of §8.2. `tests/test_cascade_engine.py` groups C–H plus the CLI; `tests/test_tsql_parser.py` group M, `TestTypeContacts` and `TestSqlTypes`. `pytest`: 501 passed.
   - **All 9 §8.2 events match the hand-authored tables** (blockers, info, exact hop sets, severities, required flags, path kinds, required and forbidden paths). Nothing was relaxed.
   - **Lineage:** `StatementLineage.comparisons` (see §5.1 *Type contacts*). `LocalRelation.inferred` marks `SELECT … INTO` relations, whose column types follow their source. No graph change: still 118 nodes and 329 edges, and the HITS golden file is unchanged.
@@ -1137,7 +1142,7 @@ GO
 
 **C. `test_hybrid_auditor.py`**
 - **A Qdrant unit** (`:memory:` + hash embedder):
-  - 20 program points (3 funcs, 2 views, 10 procs, 1 trigger, plus chunks where needed); idempotent re-ingest
+  - 16 program points (3 funcs, 2 views, 10 procs, 1 trigger, plus chunks where needed) and 9 table/synonym points; idempotent re-ingest
   - filters:
     - `reads_functions ∋ dbo.fn_getcustomertierdiscount` → {vw_orderfinancials}
     - `reads_tables ∋ dbo.ordersummary` → {usp_getcustomerstatusreport}
