@@ -65,3 +65,28 @@ def batch1_graph(batch1_model):
     sg = build_graph(batch1_model)
     rank_graph(sg)
     return sg
+
+
+@pytest.fixture(scope="session")
+def blast(batch1_graph, batch1_model):
+    """``blast(file, index=0, **kw)``: the blast radius of one Batch 2 fixture event (memoized)."""
+    from spire.graph.cascade import blast_radius
+    from spire.sql.batch2_extractor import extract_events
+
+    memo: dict = {}
+
+    def get(file: str, index: int = 0, **kw):
+        key = (file, index, tuple(sorted(kw.items())))
+        if key not in memo:
+            ev = extract_events(batch1_model, [FIXTURES / "batch2" / file]).events[index]
+            memo[key] = blast_radius(batch1_graph, batch1_model, ev, **kw)
+        return memo[key]
+
+    return get
+
+
+@pytest.fixture(scope="session")
+def audit_cases():
+    import json
+
+    return {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted((FIXTURES / "audit_cases").glob("*.json"))}

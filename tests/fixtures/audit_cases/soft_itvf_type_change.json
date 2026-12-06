@@ -1,0 +1,17 @@
+{
+  "event_file": "02_customercode_to_int.sql",
+  "event_index": 0,
+  "candidate_node": "func:dbo.fn_getactiveordersbycustomer",
+  "expected_severity": "SOFT_IMPACT",
+  "expected_line_contains": "c.CustomerCode = @CustomerCode",
+  "source_file": "02_functions.sql",
+  "canned_response": {
+    "severity": "SOFT_IMPACT",
+    "confidence": 0.85,
+    "affected_lines": [
+      23
+    ],
+    "reason": "The function compares the now-INT CustomerCode with the VARCHAR(20) parameter @CustomerCode; it still runs, but every row converts implicitly and non-numeric arguments raise conversion errors at call time.",
+    "suggested_tsql_fix": "ALTER FUNCTION dbo.fn_GetActiveOrdersByCustomer (@CustomerCode INT) ..."
+  }
+}

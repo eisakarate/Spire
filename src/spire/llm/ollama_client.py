@@ -1,7 +1,7 @@
 """Async Ollama HTTP client (PLAN.md §9.2, §9.5).
 
-M0 scope: version / tags / show / ps / pull / embed / non-streaming chat (warmup). The streaming audit path
-(stream_extract, retries, queue) builds on this in M7.
+version / tags / show / ps / pull / embed / non-streaming chat (warmup) and the streaming chat used by the
+auditor (``chat_stream``: NDJSON chunks; retries and failure policy live in ``llm/auditor.py``).
 
 Two httpx clients are used so chat and embedding calls get their own read timeouts.
 """
@@ -109,6 +109,33 @@ class OllamaClient:
             self.settings, model, messages, stream=False, fmt=fmt, num_predict=num_predict
         )
         return await self._request(self._chat, "POST", "/api/chat", json=body)
+
+
+    async def chat_stream(
+        self, model: str, messages: list[dict[str, str]], *, fmt: Any = payloads._USE_AUDIT_FORMAT,
+        num_predict: int | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Streaming /api/chat: yields each NDJSON chunk (``message.content`` fragments, then the ``done`` chunk
+        with ``done_reason`` and timing counters). ``httpx.ReadTimeout`` (silence > generate_read_s) propagates."""
+        body = payloads.build_chat_payload(self.settings, model, messages, stream=True, fmt=fmt,
+                                           num_predict=num_predict)
+        try:
+            async with self._chat.stream("POST", "/api/chat", json=body) as r:
+                if r.status_code >= 400:
+                    await r.aread()
+                    _raise_for_status(r)
+                async for line in r.aiter_lines():
+                    if not line.strip():
+                        continue
+                    msg = json.loads(line)
+                    if "error" in msg:
+                        err = str(msg["error"])
+                        if "not found" in err.lower():
+                            raise OllamaModelMissing(err)
+                        raise OllamaHTTPError(500, err)
+                    yield msg
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            raise OllamaUnavailable(f"cannot reach Ollama at {self.settings.url}: {e}") from e
 
 
 def _raise_for_status(r: httpx.Response) -> None:

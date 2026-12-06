@@ -1,0 +1,17 @@
+{
+  "event_file": "01_drop_loyaltytier.sql",
+  "event_index": 0,
+  "candidate_node": "proc:dbo.usp_searchcustomers",
+  "expected_severity": "FALSE_POSITIVE",
+  "expected_line_contains": "SELECT CustomerId, FullName, Email",
+  "source_file": "04_procedures.sql",
+  "canned_response": {
+    "severity": "FALSE_POSITIVE",
+    "confidence": 0.85,
+    "affected_lines": [
+      39
+    ],
+    "reason": "The dynamic statement selects CustomerId, FullName and Email only and the sort column is whitelisted to FullName, Email or CreatedAt; LoyaltyTier is never referenced.",
+    "suggested_tsql_fix": null
+  }
+}

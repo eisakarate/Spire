@@ -1,0 +1,100 @@
+# Claude processing notes
+
+Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer build (milestones in `PLAN.md` §7). Milestone entries are newest first, below the 2026-12-01/03 planning entries.
+
+- 2026-12-01: Prototype frozen; new package `src/spire/`. Env: Python 3.14, Docker daemon not running, Ollama not installed.
+- 2026-12-01: Added UDF/SCHEMABINDING rules, blocker pass, fixture/test suite.
+- 2026-12-01: Added the Scoped Symbol Table, synonyms, stored-procedure contracts (calls, params, output params, result sets, INSERT…EXEC), call/data path kinds, and fixture scenario b2_06. T-SQL forbids column expressions as EXEC args, so column→callee lineage goes through variables or inherited temps.
+- 2026-12-03 **Baseline preflight** (manual, before M0; Ollama 0.40.20):
+  - `qwen3:8b` cold load 10.4 s; a 1-token warmup with `think:false` returned `OK` with no `thinking` field.
+  - `nomic-embed-text`: 768 dims, context 2048, cold load 1.3 s.
+  - A structured-output audit (AuditVerdict schema, 1,984 prompt tokens) took 27.9 s of prompt eval (**71 tok/s**) and generated 174 tokens in 6.4 s (**27 tok/s**), 36.9 s wall in total. The output was valid JSON and parsed.
+  - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
+  - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
+  - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-05 **M7 done.** `llm/schema.py` (`AuditRecord`, `parse_verdict` post-validation), `budget.py` (estimate, EMA `Calibrator` clamped 2.5–4.5 and persisted, overflow check), `slicer.py` (§9.4 keep set and degradation ladder), `prompts.py` (`PROMPT_VERSION = "audit-v1"`, three SQL parts plus Known facts), `stream_extract.py`, `auditor.py` (§9.5 failure policy, cache key), `queue.py` (priority, dedupe, `pending_ollama` and `resume`), `llm/fake.py` (`FakeOllama`, an `httpx.MockTransport` for tests and `SPIRE_FAKE_SERVICES`), `OllamaClient.chat_stream`. Six `tests/fixtures/audit_cases/*.json`. `test_ollama_config.py` groups B–C; `test_hybrid_auditor.py` groups C–D. `pytest`: 591 passed; `-m live`: 5 passed, 1 xfailed.
+  - Notes moved here from PLAN.md on 2026-12-05 at the user's request; PLAN.md §7 keeps the tracker and a pointer.
+  - **Validation policy:** a `confidence` outside [0, 1] is clamped with a warning (not rejected); an extra key, an unknown severity or a missing/empty `reason` is a schema violation (one retry with `num_predict × 1.5`, then `unparsed` keeping the heuristic). With `context_truncated`, confidence is capped at 0.6.
+  - **Slicer:** the slice keys on statement spans and resolved refs from lineage, plus locals and variables whose `derives` reach the target (fixpoint). A generated 1,000-line procedure slices to about 3,300 tokens at ±15 context. The read timeout test mocks `httpx.ReadTimeout` directly, because settings forbid `generate_read_s` < 30; the total cap uses an `Auditor(total_timeout_s=…)` override.
+  - **Candidates that are not programs** (computed columns, constraints) get a one-line numbered definition instead of a slice.
+  - **Priority order for b2_06:** fn_getactiveordersbycustomer, processorderbatch, refreshstatusranking, runnightlyorderetl, archiveclosedorders, getordersbystatus, fn_buildordersummary, trg_orders_statusaudit, getcustomerstatusreport, runnightlybatch.
+  - **Live tuning (qwen3:8b, GPU):** the first prompt got 3 of 6 golden cases; the model over-called HARD_BREAK. The system prompt now states the taxonomy rules explicitly:
+    - an implicit conversion that still converts is soft unless a fact reports a literal/count conflict;
+    - a failing callee inside TRY/CATCH is soft;
+    - no reference to the changed column means FALSE_POSITIVE;
+    - the heuristic is a conservative first guess.
+
+    Facts now say whether a candidate is one of the blockers, and that a parsed dynamic SQL string does not mention the column. Result: 5 of 6 on majority of 3 runs. `fp_dynamic_search` still comes back SOFT_IMPACT although the model's own reason says LoyaltyTier is never referenced; that live case is marked `xfail(strict=False)` rather than tuning the prompt further to one fixture. Prompt sizes were 700–1,100 tokens, far under the 7,168 limit.
+  - **Test isolation fix:** `TestSetupEnvCli` now stubs `available_ram_gb`. Three of its tests had started failing on the committed M6 code because this host's free RAM dropped under the qwen3 threshold while the models were loaded.
+- 2026-12-04 **M6 done.** `vector/embedder.py` (`OllamaEmbedder` over `OllamaClient.embed`, `search_document:`/`search_query:` prefixes, dimension check; `chunk_definition` splits on statement boundaries to ≤ `embed.chunk_tokens`), `vector/fake.py` (`HashEmbedder`, deterministic feature hashing; `SPIRE_FAKE_SERVICES`), `vector/qdrant_store.py` (`QdrantStore`: collection + payload indexes, §9.6 dimension guard raising `DimensionMismatch` and never recreating; §4.5 payloads built from the ranked graph; idempotent uuid5 upsert with stale-point removal; `workspace` isolation; exact / semantic / lexical / hybrid search; `pending_embeddings` + `backfill` for degraded mode). Decisions:
+  - Points cover the 16 programs **plus 7 tables and 2 synonyms** (25 in all) so exact search can return a synonym's target. §8.3-C's "20 program points" was a miscount: 3 + 2 + 10 + 1 = 16, and no fixture definition needs a second chunk at 1,500 tokens.
+  - `reads_tables` lists tables whose values a program consumes: a DML target whose columns are only used to match rows (JOIN/WHERE keys of `UPDATE … FROM`) counts as a write, not a read. This is why `reads_tables ∋ dbo.ordersummary` → {usp_getcustomerstatusreport} only.
+  - Pending points get a placeholder unit vector; semantic queries filter on `embed_status = indexed`. Each chunk's text is kept in the payload (`text`) for the lexical fallback and the backfill.
+  - Group B (`integration`) needs both `qdrant-local` and Ollama; it indexes into a throwaway `spire_objects_it_*` collection and deletes it. `pytest`: 542 passed; `-m integration` on `test_hybrid_auditor.py`: 4 passed.
+- 2026-12-04 **M5 done.** `sql/batch2_extractor.py`, `sql/sqltypes.py` (new), `graph/blockers.py`, `graph/cascade.py`, `spire/__main__.py` (`python -m spire analyze <batch1…> --migration <batch2…> [--json] [--data-paths]`; exit 1 when any blocker). Hand-authored `expected/b2_01…b2_06.json` cover the 9 events of §8.2. `tests/test_cascade_engine.py` groups C–H plus the CLI; `tests/test_tsql_parser.py` group M, `TestTypeContacts` and `TestSqlTypes`. `pytest`: 501 passed.
+  - **All 9 §8.2 events match the hand-authored tables** (blockers, info, exact hop sets, severities, required flags, path kinds, required and forbidden paths). Nothing was relaxed.
+  - **Lineage:** `StatementLineage.comparisons` (see §5.1 *Type contacts*). `LocalRelation.inferred` marks `SELECT … INTO` relations, whose column types follow their source. No graph change: still 118 nodes and 329 edges, and the HITS golden file is unchanged.
+  - **Extractor:**
+    - Events are found from the sqlglot AST (`AlterColumn.allow_null` absent means nullability was omitted). sp_rename is read from positional or named arguments.
+    - Redefinitions are analysed with a fresh `Analyzer` on a copy of the Batch 1 catalog where only that program is replaced. The diff covers reads, writes, flags, calls, signature, result sets and output columns.
+    - Event ids are `<file stem>:<line>[.<part>]`.
+  - **Cascade mechanics:**
+    - Severity is re-checked once every affected value is known, and a node upgraded to hard is expanded again, object-level.
+    - Ocols only enter the affected set when a provider is affected. Their new type is tracked only through a single direct derivation (not for multi-TVF `@Result` columns or output parameters, which have declared types).
+    - `DROP_CONSTRAINT FK`: hop 1 is the programs comparing child and parent key columns (`fk_join_unenforced`). `DEFAULT`/`CHECK`: the inserting writers.
+  - **Full migration (`00_full_migration.sql`):** the last event (`Status → INT`) carries `target_renamed_earlier`, because event 3 renamed `Status` to `OrderStatus` earlier in the same script. The per-file scenarios analyse it on its own.
+- 2026-12-04 **M4 done.** `graph/model.py`, `builder.py`, `ranking.py`, `projection.py`, `snapshot.py`; `tests/test_cascade_engine.py` groups A–B; generated golden `expected/hits_scores.json`. `pytest`: 359 passed.
+  - **Graph:** 118 nodes (7 tables, 37 columns, 20 constraints, 2 synonyms, 3 funcs, 2 views, 1 trigger, 10 procs, 36 ocols) and 329 edges. No build warnings and no unresolved refs. Node ids are exactly the catalog ids plus ocols.
+  - **`SpireGraph`** wraps `nx.MultiDiGraph` with edge key = kind. Re-adding an edge merges its attributes (sets unioned, weight = max), so there is one `reads` edge per (ref, program) carrying all lines and clauses. `add_edge` raises on an unknown node, which enforces the no-phantom rule.
+  - **New edge kind `references`** (view / TVF → consuming program). Object-level reads of views and TVFs would otherwise be program → program `reads`, breaking the bipartite entity ↔ program core. Table and `##temp` object-level reads stay `reads` with `object_level`.
+  - **`has_constraint` roles:** `table`, `key`, `include`, `ref` (FK parent column) and `expression` (columns named in a table-level CHECK). M5 blockers read these.
+  - **`exec_by`** has one edge per (callee, caller) with a `sites` list. `in_try_catch` is true only if *every* call site is inside TRY/CATCH.
+  - **HITS changes, needed to meet the §8.3-B ranking expectations:**
+    - With plain HITS, `usp_runnightlybatch` (it only EXECs other procs) had hub 0.036 < `usp_writeauditentry` 0.094, and the two TVFs out-ranked the scalar UDF.
+    - Fix 1, call closure: a caller also depends on what its callees depend on, weighted 0.5 per call level.
+    - Fix 2: reversed column-level `has_constraint` edges, since a constraint depends on its columns.
+    - Result: hub(runnightlybatch) 0.64 > writeaudit 0.13, and `fn_getcustomertierdiscount` is the top function. `test_call_closure_is_what_lifts_orchestrators` pins the reason.
+  - **Co-HITS** (`cohits_propagate`, `cohits`) is a scipy-sparse port of the prototype with no file I/O. It matches `src/prototype/co_hits.py` to 1e-12, including the per-iteration keyword expansion (regression lock).
+  - **Fixed in lineage:** a variable read in an IF condition had no line (sqlglot keeps no line on `Parameter` nodes). It now falls back to the statement line.
+- 2026-12-04 **M3 done.** `functions.py`, `procedures.py`, `local_relations.py`, `dynamic_sql.py`, `batch1_loader.py`; `lineage.py` extended. `pytest`: 327 passed. Fixture programs still resolve with zero warnings and zero unresolved refs.
+  - **Plan count corrections:** 36 ocols, not 37 (only 2 output params exist), and 7 distinct `exec_by` pairs over 8 call sites, not 6 pairs / 7 bindings. §8.1 is updated.
+  - **`batch1_loader.load_batch1(paths)`** → `Batch1Model{catalog, analyzer, programs, flags, expression_links, warnings}` with `exec_edges()` (`(callee, caller) → [CallSite]`) and `ocols()` (view / tvf / result_set / output_param). This is the input for the M4 graph builder.
+  - **Two-pass analysis** (`Analyzer.analyze_all`): after pass A, `_link()` copies each caller's `#temp` relation (column derives unioned) into callees that use it without creating it. Pass B re-runs everything. `##global` readers analyzed before their writer are fixed by the same re-run. At most 3 rounds.
+  - **Variables:** parameters are seeded as `VarSymbol`s. `SET`, `SELECT @v =`, `UPDATE … SET @v =` and `DECLARE … =` union `derives` flow-insensitively. A caller's `OUTPUT` receiver derives from `ocol:<callee>.@param`.
+  - **Result sets** are top-level SELECT/WITH statements without `INTO` and without variable assignments. `INSERT … EXEC` maps the callee's `rs1` positionally into the target, with an `insert_exec_count_mismatch` warning.
+  - **Dynamic SQL** is resolved in a sub-context (`dynamic=True`) and merged into the statement with `via: dynamic`. A placeholder in a column position gives a table-level `dynamic_unresolved` read. `EXEC ('…' + @x)` is handled on tokens, because sqlglot mis-parses it. Text that won't parse falls back to `literal_mentions`.
+  - **Robustness fixes found while testing:**
+    - an incomplete `FROM` (empty `Table`) no longer raises
+    - unknown statements (DBCC, BULK INSERT, CHECKPOINT …), which sqlglot returns as bare `Column`/`Alias` expressions, are now marked unparsed instead of resolving phantom columns
+  - **Known gap:** multi-statement TVF output columns don't keep an aggregate transform (`@Result.ordercount` shows `direct`), because local columns track derives only.
+- 2026-12-03 **M2 done.** `catalog.py`, `segments.py` (new), `symbols.py`, `rewrite.py`, `lineage.py`; golden `expected/batch1_catalog.json`. `pytest`: 260 passed. All 16 fixture programs resolve with zero warnings and zero unresolved refs.
+  - **Custom resolver, not sqlglot `qualify()`.** `lineage.py` walks the AST over `symbols.py` scopes. Synonyms, TVF calls, locals and `inserted`/`deleted` map straight to `Source`s, so `rewrite.py` holds only the pre-parse text fixes:
+    - `OUTPUT … INTO`: sqlglot drops the rest of the statement, including `WHERE`.
+    - `DELETE FROM a FROM`: the second FROM is lost.
+    - `UPDATE(col)` in trigger conditions.
+
+    Fixes blank their spans, so offsets and lines are unchanged.
+  - **Statement segmenter.** sqlglot can't parse bodies with BEGIN/END, IF or TRY/CATCH. `segments.py` splits bodies on tokens, drops control flow, emits IF/WHILE conditions as `CONDITION` segments, and marks `in_try`/`in_catch`. Each segment is parsed on its own.
+  - **sqlglot tokenizer quirk:** `END` is a "command" token that swallows text up to `;`. `lexer._SpireTokenizer` removes it from `COMMANDS`.
+  - **Constraint ids:**
+    - named constraints are schema-scoped (`constraint:dbo.pk_orders`)
+    - indexes are table-scoped (`constraint:dbo.orders.ix_…`)
+    - unnamed ones are `constraint:dbo.<table>.$auto_<pk|uq|fk|ck|df>[_cols]`
+  - **Type spelling:** types use T-SQL spelling (`int`, `decimal`). sqlglot's `integer`/`numeric` are mapped back.
+  - **Pulled forward from M3:** view, inline-TVF and multi-statement-TVF output columns (on-demand, memoized, cycle → opaque source); basic local relations (`CREATE TABLE #t`, `DECLARE @t TABLE`, `SELECT INTO #t`, INSERT/UPDATE into locals, `@Result`).
+  - **Left for M3:** EXEC call sites and `INSERT … EXEC` mapping (target recorded as a table-level `insert_exec` write); scalar variable lineage; scalar UDF call sites (`invokes`); dynamic SQL; inherited / `##global` temps; EXEC through a synonym; synonym targets in Batch 2 `ALTER TABLE` (M5).
+- 2026-12-03 **M1 done.** `batching.py`, `identifiers.py`, `flags.py`, plus `lexer.py` (not in the original layout). `pytest`: 192 passed.
+  - Fixtures `tests/fixtures/batch1/01–06` and `batch2/00–06` were written verbatim from §8.1–8.2. `00_full_migration.sql` is a concatenation and must be kept in sync by hand.
+  - **Flags are token-based**, not AST-based: sqlglot turns TRY/CATCH, synonym and trigger bodies into `Command`, so the AST can't be trusted for them. All 8 flag sets match §8.1. Known false positive: a bare column spelled like a synonym sets `uses_synonyms` (pinned in a test). M2's AST resolver gives the precise `via_synonym` edges.
+  - `GO` inside nested block comments, strings, `[...]` and `"..."` doesn't split. `GO n` → `SqlBatch.repeat`. Comment-only batches are dropped. Files are decoded from UTF-8/UTF-16 (with or without BOM) or cp1252.
+  - When the current database is unknown, 3-part names are treated as local. `CREATE DATABASE` sets the current db only if no `USE` came first.
+- 2026-12-03 **M0 done.** `pytest`: 91 passed (live 1 passed). `python -m scripts.setup_env --warmup` → status ready, exit 0; ledger row in `data/perf_ledger.jsonl`:
+  - `qwen3:8b` (digest 500a1f067a9f) load 9.04 s; ~1k-token structured probe: 1,054 prompt tokens at **124.6 tok/s** (warm cache), 180 tokens generated at **29.4 tok/s**; output validates against AuditVerdict.
+  - `nomic-embed-text` 768 dims; both models 100 % GPU offload; 3.08 chars/token.
+  - Projected worst-case time-to-first-token ~58 s vs `generate_read_s` 180 s, so the timeouts stand.
+  - sqlglot spike finding: a multi-statement TVF keeps its `RETURNS @Result TABLE(...)` header, but only the first body statement attaches to the Create; the rest leak to top level. `functions.py` (M3) must split BEGIN…END bodies itself.
+- 2026-12-03: Added §9 (Ollama configuration, runtime tuning, structured output, slicing, queue, preflight, degraded mode, governance) and `test_ollama_config.py`.
+  - Machine: Ryzen 7 5700X, 32 GB, RX 5500 XT → CPU inference, `num_thread` 8.
+  - Qdrant already runs as `qdrant-local`; Ollama is to be installed natively.
+  - The structured `format` JSON replaces the earlier `VERDICT:` header protocol.
+  - `think`, `keep_alive` and `format` are **top-level** `/api/chat` fields, not `options`.

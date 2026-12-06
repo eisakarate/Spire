@@ -1,0 +1,19 @@
+{
+  "event_file": "03_rename_status.sql",
+  "event_index": 0,
+  "candidate_node": "trigger:dbo.trg_orders_statusaudit",
+  "expected_severity": "HARD_BREAK",
+  "expected_line_contains": "Status",
+  "source_file": "05_triggers_indexes.sql",
+  "canned_response": {
+    "severity": "HARD_BREAK",
+    "confidence": 0.85,
+    "affected_lines": [
+      7,
+      10,
+      13
+    ],
+    "reason": "After the rename the trigger still references Status in UPDATE(Status), d.Status and i.Status; the column no longer exists, so the trigger fails to compile and every UPDATE on dbo.Orders fails.",
+    "suggested_tsql_fix": "Replace Status with OrderStatus in UPDATE(), the CONCAT and the WHERE clause of dbo.trg_Orders_StatusAudit."
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "event_file": "06_status_to_int.sql",
+  "event_index": 0,
+  "candidate_node": "proc:dbo.usp_runnightlybatch",
+  "expected_severity": "SOFT_IMPACT",
+  "expected_line_contains": "usp_ProcessOrderBatch",
+  "source_file": "06_procedure_chains.sql",
+  "canned_response": {
+    "severity": "SOFT_IMPACT",
+    "confidence": 0.85,
+    "affected_lines": [
+      101
+    ],
+    "reason": "The procedure does not reference Orders.Status itself; its callees fail after the change, but the calls run inside BEGIN TRY so the error is caught and logged instead of propagating.",
+    "suggested_tsql_fix": null
+  }
+}

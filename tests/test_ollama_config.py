@@ -1,14 +1,19 @@
 """Ollama configuration, payloads and preflight (PLAN.md §9.9).
 
-M0 covers group A (settings & payloads), group D (preflight & setup_env) and a live preflight smoke test.
-Groups B (slicer), C (AuditVerdict streaming/failures/queue) and E (degraded mode) arrive with M7/M8.
+- A settings & payloads (M0)
+- B slicer, budget calibration and context-overflow retry (M7)
+- C AuditVerdict validation, stream extraction, failure handling and the audit queue (M7)
+- D preflight & setup_env (M0)
+- E degraded mode arrives with the API (M8); F live smoke tests.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -207,6 +212,462 @@ class TestPayloads:
             AuditVerdict.model_validate({**v.model_dump(), "severity": "MAYBE"})
 
 
+# ======================================================================================= B. slicer
+def big_proc(n_lines: int = 1000) -> tuple[str, dict[str, int]]:
+    """Deterministic ~1,000-line procedure: header with 6 params, 40 DECLAREs, 2 CREATE TABLE #…, a 2-level CTE
+    ending in dbo.Orders.Status (~L120), an UPDATE alias write (~L640), a #TempOrders transitive step (~L910) and
+    unrelated filler. Returns (sql, marker lines)."""
+    out = ["CREATE PROCEDURE dbo.usp_BigReport",
+           "    @Status VARCHAR(20), @FromDate DATE, @ToDate DATE,",
+           "    @CustomerId INT, @Limit INT = 100, @Verbose BIT = 0",
+           "AS", "BEGIN", "    SET NOCOUNT ON;"]
+    out += [f"    DECLARE @v{i:02d} INT = {i};" for i in range(40)]
+    out += ["    CREATE TABLE #TempOrders (OrderId INT, Status VARCHAR(20));",
+            "    CREATE TABLE #Scratch (Id INT, Note NVARCHAR(100));"]
+    marks: dict[str, int] = {}
+    k = 0
+    while len(out) < n_lines - 2:
+        ln = len(out) + 1
+        if ln >= 120 and "alias" not in marks:
+            marks["alias"] = ln
+            out.append("    SELECT o.OrderId, o.Status FROM dbo.Orders AS o WHERE o.CustomerId = @CustomerId;")
+            marks["cte"] = len(out) + 1
+            out += ["    WITH Ranked AS (",
+                    "        SELECT o.OrderId, o.Status AS CurrentStatus FROM dbo.Orders AS o",
+                    "    ), Latest AS (",
+                    "        SELECT r.OrderId, r.CurrentStatus FROM Ranked AS r",
+                    "    )",
+                    "    INSERT INTO #TempOrders (OrderId, Status)",
+                    "    SELECT l.OrderId, l.CurrentStatus FROM Latest AS l WHERE l.CurrentStatus <> 'Closed';"]
+            marks["cte_end"] = len(out)
+        elif ln >= 640 and "update" not in marks:
+            marks["update"] = ln
+            out.append("    UPDATE o SET o.Status = 'Shipped' FROM dbo.Orders o WHERE o.Status = @Status;")
+        elif ln >= 910 and "temp" not in marks:
+            marks["temp"] = ln
+            out += ["    INSERT INTO dbo.OrderSummary (OrderId, CustomerId, CurrentStatus, StatusRank)",
+                    "    SELECT t.OrderId, 1, t.Status, 1 FROM #TempOrders AS t;"]
+        else:
+            out.append(f"    UPDATE dbo.AuditLog SET ChangeNote = N'note {k}' WHERE AuditId = {k};")
+            k += 1
+    out += ["    DROP TABLE #TempOrders;", "END;"]
+    return "\n".join(out) + "\n", marks
+
+
+@pytest.fixture(scope="module")
+def big():
+    """Batch 1 fixtures + the generated procedure, the b2_06 event (Status → INT) and its blast radius."""
+    from spire.graph.builder import build_graph
+    from spire.graph.cascade import blast_radius
+    from spire.graph.ranking import rank_graph
+    from spire.sql.batch1_loader import load_batch1
+    from spire.sql.batch2_extractor import extract_events
+    from spire.sql.batching import SqlSourceFile
+
+    sql, marks = big_proc()
+    srcs = [SqlSourceFile.read(f) for f in sorted((REPO / "tests/fixtures/batch1").glob("*.sql"))]
+    model = load_batch1([*srcs, SqlSourceFile.from_text("99_big.sql", sql)])
+    sg = build_graph(model)
+    rank_graph(sg)
+    ev = extract_events(model, [REPO / "tests/fixtures/batch2/06_status_to_int.sql"]).events[0]
+    return SimpleNamespace(sql=sql, lines=sql.split("\n"), marks=marks, model=model, sg=sg,
+                           br=blast_radius(sg, model, ev), pid="proc:dbo.usp_bigreport")
+
+
+def _slice(big, **kw):
+    from spire.llm.slicer import slice_program
+
+    args = {"budget_tokens": 4500, "context_lines": 15, "chars_per_token": 3.0, "target_label": "dbo.orders.status"}
+    return slice_program(big.model, big.pid, {"column:dbo.orders.status"}, **(args | kw))
+
+
+def _rendered(res) -> dict[int, str]:
+    out = {}
+    for line in res.text.split("\n"):
+        m = re.match(r"^\s*(\d+): (.*)$", line)
+        if m:
+            out[int(m.group(1))] = m.group(2)
+    return out
+
+
+class TestSlicer:
+    def test_big_proc_fits_budget(self, big):
+        from spire.llm.auditor import Auditor
+        from spire.llm.budget import estimate_tokens
+
+        res = _slice(big)
+        assert res.sliced and not res.truncated and res.tokens <= 4500
+        s = settings().ollama
+        req = Auditor(s, None, big.sg, big.model).prepare(big.br, big.pid)
+        assert req.candidate.sliced
+        total = sum(estimate_tokens(m["content"], s.budget.chars_per_token) for m in req.messages)
+        assert total <= s.chat.num_ctx - s.chat.num_predict
+
+    def test_declarations_and_targets_kept(self, big):
+        res = _slice(big)
+        shown = _rendered(res)
+        for n, text in enumerate(big.lines, 1):
+            if "DECLARE" in text or "CREATE TABLE #" in text:
+                assert n in shown, n
+        m = big.marks
+        must = [m["alias"], *range(m["cte"], m["cte_end"] + 1), m["update"], m["temp"], m["temp"] + 1]
+        assert set(must) <= set(shown)
+        for n in must:      # context ±15 around each target statement
+            assert {n - 15, n + 15} <= set(shown) | {n for n in range(1, 7)}
+        assert set(range(1, 6)) <= set(shown)          # header: CREATE … BEGIN with the 6 params
+
+    def test_original_line_numbers_and_markers(self, big):
+        res = _slice(big)
+        for n, text in _rendered(res).items():
+            assert text == big.lines[n - 1]
+        pl = big.model.programs[big.pid]
+        starts = [st.line for st in pl.statements]
+        markers = re.findall(r"-- … lines (\d+)–(\d+) omitted \((\d+) statements, none reference dbo\.orders\.status\) …",
+                             res.text)
+        assert markers and len(markers) == len(res.omitted)
+        for a, b, k in markers:
+            a, b, k = int(a), int(b), int(k)
+            assert not set(range(a, b + 1)) & set(_rendered(res))
+            assert k == sum(1 for s in starts if a <= s <= b)
+
+    def test_deterministic(self, big):
+        assert _slice(big).text == _slice(big).text
+
+    def test_fixture_procs_unchanged(self, batch1_model):
+        from spire.llm.slicer import number_lines, slice_program
+
+        for pid in batch1_model.programs:
+            info = batch1_model.catalog.programs[pid.split(":", 1)[1]]
+            res = slice_program(batch1_model, pid, {"column:dbo.orders.status"}, budget_tokens=4500,
+                                context_lines=15, chars_per_token=3.0)
+            assert not res.sliced
+            lines = {info.start_line + i: t for i, t in enumerate(info.definition.split("\n"))}
+            assert res.text == number_lines(lines)
+
+    def test_degradation_ladder(self, batch1_sources):
+        from spire.llm.slicer import slice_program
+        from spire.sql.batch1_loader import load_batch1
+        from spire.sql.batching import SqlSourceFile
+
+        body = ["CREATE PROCEDURE dbo.usp_Many AS", "BEGIN"]
+        body += [f"    DECLARE @unrelated{i:02d} INT = {i};" for i in range(20)]
+        body += [f"    UPDATE dbo.Orders SET Status = 'S{i:03d}' WHERE OrderId = {i} AND CustomerId > 0;"
+                 for i in range(400)]
+        body += ["END;"]
+        model = load_batch1([*batch1_sources, SqlSourceFile.from_text("98_many.sql", "\n".join(body) + "\n")])
+        hot = 2 + 20 + 350 + 1            # the 351st UPDATE
+        res = slice_program(model, "proc:dbo.usp_many", {"column:dbo.orders.status"}, budget_tokens=1500,
+                            context_lines=15, chars_per_token=3.0, priority_lines={hot})
+        assert res.truncated and res.tokens <= 1500 and res.context_lines == 0
+        assert res.ladder == ["context ±15", "context ±5", "context ±0", "dropped unrelated DECLAREs",
+                              "collapsed long lists", "truncated target statements"]
+        shown = _rendered(res)
+        assert hot in shown and 23 in shown            # priority statement first, then the earliest
+        assert not any("@unrelated" in t for t in shown.values())
+
+
+class TestBudget:
+    def test_calibration_ema_and_clamp(self, tmp_path):
+        from spire.llm.budget import Calibrator
+
+        c = Calibrator(3.0, path=tmp_path / "cal.json")
+        assert c.observe(3500, 1000) == pytest.approx(3.15)
+        for _ in range(50):
+            c.observe(10_000, 1000)
+        assert c.chars_per_token == 4.5
+        for _ in range(50):
+            c.observe(1000, 1000)
+        assert c.chars_per_token == 2.5
+        assert Calibrator(3.0, path=tmp_path / "cal.json").chars_per_token == 2.5   # persisted
+        assert c.observe(1000, None) == 2.5                                       # no count, no change
+
+    async def test_overflow_retries_with_smaller_budget(self, batch1_graph, batch1_model, blast):
+        from spire.llm.auditor import Auditor
+        from spire.llm.fake import FakeOllama
+
+        fake = FakeOllama(prompt_eval_count=999_999)
+        s = settings().ollama
+        async with OllamaClient(s, transport=fake.transport) as client:
+            rec = await Auditor(s, client, batch1_graph, batch1_model).audit(
+                blast("06_status_to_int.sql"), "proc:dbo.usp_refreshstatusranking")
+        assert rec.status == "done" and "context_overflow_retry" in rec.flags
+        assert len(fake.requests) == 2           # retried once, not again
+        second = fake.requests[1]["messages"][1]["content"]
+        assert "sliced to lines" in second
+
+
+# ======================================================================================= C. verdicts, streaming, failures, queue
+def _ndjson(text: str, *, done_reason: str = "stop", pec: int = 900, size: int = 7) -> httpx.Response:
+    lines = [json.dumps({"message": {"role": "assistant", "content": text[i:i + size]}, "done": False})
+             for i in range(0, len(text), size)]
+    lines.append(json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
+                             "done_reason": done_reason, "prompt_eval_count": pec, "eval_count": 80}))
+    return httpx.Response(200, content=("\n".join(lines) + "\n").encode())
+
+
+VALID = {"severity": "HARD_BREAK", "confidence": 0.9, "affected_lines": [72],
+         "reason": "ls.CurrentStatus <> 'Closed' fails after Status becomes INT.", "suggested_tsql_fix": None}
+REFRESH = "proc:dbo.usp_refreshstatusranking"
+
+
+@pytest.fixture
+def auditor_for(batch1_graph, batch1_model):
+    from spire.llm.auditor import Auditor
+
+    def make(client, **kw):
+        return Auditor(settings().ollama, client, batch1_graph, batch1_model, **kw)
+
+    return make
+
+
+class TestStreamExtract:
+    @pytest.mark.parametrize("size", [1, 2, 5, 13, 1000])
+    def test_severity_first_and_reason_deltas(self, size):
+        from spire.llm.stream_extract import StreamExtractor
+
+        reason = 'quote " backslash \\ newline\n tab\t unicode é ✓ 😀 and "severity": "FALSE_POSITIVE"'
+        doc = json.dumps({"severity": "SOFT_IMPACT", "confidence": 0.5, "affected_lines": [1, 2],
+                          "reason": reason, "suggested_tsql_fix": "SELECT 1;"}, ensure_ascii=size % 2 == 1)
+        ex = StreamExtractor()
+        events = []
+        for i in range(0, len(doc), size):
+            events += ex.feed(doc[i:i + size])
+        assert events[0] == ("severity", "SOFT_IMPACT")
+        assert [e for e in events if e[0] == "severity"] == [("severity", "SOFT_IMPACT")]
+        assert "".join(t for k, t in events if k == "reason_delta") == reason == ex.reason
+        assert json.loads(ex.text)["reason"] == reason
+
+
+class TestVerdictValidation:
+    @pytest.mark.parametrize("bad", [
+        {**VALID, "extra": 1},
+        {**VALID, "severity": "MAYBE"},
+        {k: v for k, v in VALID.items() if k != "reason"},
+        {**VALID, "reason": ""},
+    ])
+    def test_schema_violations(self, bad):
+        from spire.llm.schema import VerdictError, parse_verdict
+
+        with pytest.raises(VerdictError):
+            parse_verdict(json.dumps(bad))
+
+    def test_invalid_json(self):
+        from spire.llm.schema import VerdictError, parse_verdict
+
+        with pytest.raises(VerdictError, match="invalid JSON"):
+            parse_verdict('{"severity": "HARD_BREAK", ')
+
+    def test_confidence_clamped_not_rejected(self):
+        from spire.llm.schema import parse_verdict
+
+        v, warns, _ = parse_verdict(json.dumps({**VALID, "confidence": 1.4}))
+        assert v.confidence == 1.0 and "clamped" in warns[0]
+
+    def test_lines_filtered_and_fix_checked(self):
+        from spire.llm.schema import parse_verdict
+
+        v, warns, flags = parse_verdict(json.dumps({**VALID, "affected_lines": [3, 72, 999],
+                                                    "suggested_tsql_fix": "this is ((( not sql"}),
+                                        line_range=(53, 73))
+        assert v.affected_lines == [72] and "[3, 999]" in warns[0] and flags == ["fix_unparsed"]
+        v, _, flags = parse_verdict(json.dumps({**VALID, "suggested_tsql_fix": "UPDATE dbo.t SET c = 1 WHERE id = 2;"}))
+        assert flags == []
+
+
+class TestAuditFailures:
+    async def test_stream_events_and_record(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+
+        fake = FakeOllama(responses={REFRESH: VALID}, chunk_size=3)
+        events = []
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH,
+                                                  lambda n, d: events.append((n, d)))
+        names = [n for n, _ in events]
+        assert names[0] == "audit_started" and names[1] == "severity" and names[-1] == "verdict"
+        assert set(names[2:-1]) == {"reason_delta"}
+        assert "".join(d["text"] for n, d in events if n == "reason_delta") == VALID["reason"]
+        assert rec.status == "done" and rec.source == "llm" and rec.verdict.severity == "HARD_BREAK"
+        assert rec.verdict.affected_lines == [72] and rec.model == "qwen3:8b" and rec.prompt_version == "audit-v1"
+        assert rec.prompt_eval_count and rec.load_ms == 5 and rec.eval_ms == 60
+
+    @pytest.mark.parametrize("bad", ['{"severity": "MAYBE", "confidence": 0.5, "affected_lines": [], "reason": "x",'
+                                     ' "suggested_tsql_fix": null}', "not json at all"])
+    async def test_invalid_output_retries_then_unparsed(self, auditor_for, blast, bad):
+        with respx.mock(base_url=BASE) as router:
+            route = router.post("/api/chat").mock(side_effect=lambda req: _ndjson(bad))
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "unparsed" and rec.source == "heuristic" and rec.verdict is None
+        assert rec.severity == "HARD_BREAK"              # the heuristic is kept
+        bodies = [json.loads(c.request.content) for c in route.calls]
+        assert [b["options"]["num_predict"] for b in bodies] == [1024, 1536]
+
+    async def test_length_cutoff_retries_with_larger_num_predict(self, auditor_for, blast):
+        answers = iter([_ndjson(json.dumps(VALID)[:40], done_reason="length"), _ndjson(json.dumps(VALID))])
+        with respx.mock(base_url=BASE) as router:
+            route = router.post("/api/chat").mock(side_effect=lambda req: next(answers))
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "done" and rec.attempts == 2
+        assert json.loads(route.calls[1].request.content)["options"]["num_predict"] == 1536
+
+    @pytest.mark.parametrize("failure", [httpx.ConnectTimeout("slow"), httpx.ConnectError("refused"),
+                                         httpx.Response(503, text="busy")])
+    async def test_unavailable_backoff_then_pending(self, auditor_for, blast, failure):
+        slept = []
+
+        async def sleep(s):
+            slept.append(s)
+
+        def fail(req):
+            if isinstance(failure, httpx.Response):
+                return failure
+            raise failure
+
+        with respx.mock(base_url=BASE) as router:
+            route = router.post("/api/chat").mock(side_effect=fail)
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client, sleep=sleep).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert slept == [1.0, 2.0, 4.0] and route.call_count == 4
+        assert rec.status == "pending_ollama" and rec.error["kind"] == "unavailable"
+
+    async def test_read_timeout_fails(self, auditor_for, blast):
+        with respx.mock(base_url=BASE) as router:
+            router.post("/api/chat").mock(side_effect=httpx.ReadTimeout("silence"))
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "failed" and rec.error["kind"] == "timeout"
+
+    async def test_total_timeout_fails(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+
+        fake = FakeOllama(delay_s=0.5)
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            rec = await auditor_for(client, total_timeout_s=0.05).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "failed" and rec.error["kind"] == "timeout"
+
+    async def test_model_missing_and_http_errors(self, auditor_for, blast):
+        with respx.mock(base_url=BASE) as router:
+            router.post("/api/chat").mock(return_value=httpx.Response(404, text='{"error":"model \\"qwen3:8b\\" not found"}'))
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "pending_ollama" and rec.error["kind"] == "model_missing" and "pull" in rec.error["hint"]
+        with respx.mock(base_url=BASE) as router:
+            router.post("/api/chat").mock(return_value=httpx.Response(500, text="boom"))
+            async with OllamaClient(settings().ollama) as client:
+                rec = await auditor_for(client).audit(blast("06_status_to_int.sql"), REFRESH)
+        assert rec.status == "failed" and rec.error == {"kind": "http", "status": 500, "message": "boom"}
+
+    async def test_truncated_context_caps_confidence(self, big):
+        from spire.llm.auditor import Auditor
+        from spire.llm.fake import FakeOllama
+
+        s = settings(ollama__budget__candidate_tokens=500).ollama
+        fake = FakeOllama(responses={big.pid: {**VALID, "affected_lines": [big.marks["update"]], "confidence": 0.95}})
+        async with OllamaClient(s, transport=fake.transport) as client:
+            rec = await Auditor(s, client, big.sg, big.model).audit(big.br, big.pid)
+        assert rec.context_truncated and rec.sliced_ranges and rec.verdict.confidence == 0.6
+
+
+B2_06_ORDER = [
+    "func:dbo.fn_getactiveordersbycustomer", "proc:dbo.usp_processorderbatch", "proc:dbo.usp_refreshstatusranking",
+    "proc:dbo.usp_runnightlyorderetl", "proc:dbo.usp_archiveclosedorders", "proc:dbo.usp_getordersbystatus",
+    "func:dbo.fn_buildordersummary", "trigger:dbo.trg_orders_statusaudit", "proc:dbo.usp_getcustomerstatusreport",
+    "proc:dbo.usp_runnightlybatch",
+]
+
+
+class TestAuditQueue:
+    def test_priority_order_b2_06(self, batch1_graph, blast):
+        from spire.llm.queue import order_nodes, priority
+
+        br = blast("06_status_to_int.sql")
+        assert order_nodes(br, batch1_graph) == B2_06_ORDER
+        # hand check of the formula: hop 1 hard with authority a → 1.2·(0.5 + 0.5a); hop 2 soft → 0.6·0.5
+        a = batch1_graph.node("func:dbo.fn_getactiveordersbycustomer")["hits_authority"]
+        assert priority(br.node("func:dbo.fn_getactiveordersbycustomer"), batch1_graph, 0.6) == pytest.approx(1.2 * (0.5 + 0.5 * a))
+        assert priority(br.node("proc:dbo.usp_runnightlybatch"), batch1_graph, 0.6) == pytest.approx(0.3)
+        # dynamic SQL (needs_review) gets the 1.15 boost
+        b1 = blast("01_drop_loyaltytier.sql")
+        assert priority(b1.node("proc:dbo.usp_searchcustomers"), batch1_graph, 0.6) == pytest.approx(0.5 * 1.15)
+
+    async def test_runs_in_priority_order_without_overlap(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+        from spire.llm.queue import AuditQueue
+
+        fake = FakeOllama(delay_s=0.01)
+        events = []
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            q = AuditQueue(auditor_for(client), emit=lambda n, d: events.append((n, d)))
+            q.submit(blast("06_status_to_int.sql"))
+            recs = await q.run()
+        assert [r.node_id for r in recs] == B2_06_ORDER and fake.max_in_flight == 1
+        assert events[0] == ("queued", {"order": B2_06_ORDER})
+        assert [d for n, d in events if n == "progress"][-1] == {"done": 10, "total": 10}
+        per_item = [n for n, d in events if d.get("node_id") == REFRESH]
+        assert per_item[0] == "audit_started" and per_item[1] == "severity" and per_item[-1] == "verdict"
+        assert q.snapshot()["done"] == B2_06_ORDER
+
+    async def test_concurrency_two_overlaps(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+        from spire.llm.queue import AuditQueue
+
+        fake = FakeOllama(delay_s=0.02)
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            q = AuditQueue(auditor_for(client), concurrency=2)
+            q.submit(blast("06_status_to_int.sql"))
+            await q.run()
+        assert fake.max_in_flight == 2
+
+    async def test_dedupe_and_cache(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+        from spire.llm.queue import AuditQueue
+
+        fake = FakeOllama()
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            auditor = auditor_for(client)
+            q = AuditQueue(auditor)
+            br = blast("06_status_to_int.sql")
+            assert len(q.submit(br)) == 10 and q.submit(br) == []
+            await q.run()
+            n = len(fake.requests)
+            q2 = AuditQueue(auditor)
+            q2.submit(br)
+            again = await q2.run()
+        assert n == 10 and len(fake.requests) == 10 and all(r.cached for r in again)
+
+    async def test_ollama_down_mid_run_then_resume(self, auditor_for, blast):
+        from spire.llm.fake import FakeOllama
+        from spire.llm.queue import AuditQueue
+
+        fake = FakeOllama()
+        events = []
+        tripped = []
+
+        def emit(name, data):
+            events.append((name, data))
+            if name == "verdict" and not tripped:
+                tripped.append(True)
+                fake.online = False          # goes down once, after the first completed audit
+
+        async def no_sleep(_):
+            return None
+
+        async with OllamaClient(settings().ollama, transport=fake.transport) as client:
+            q = AuditQueue(auditor_for(client, sleep=no_sleep), emit=emit)
+            q.submit(blast("06_status_to_int.sql"))
+            first = await q.run()
+            assert [r.status for r in first] == ["done", "pending_ollama"]
+            assert [d for n, d in events if n == "pending_ollama"] == [{"remaining": 9, "kind": "unavailable"}]
+            assert q.pending == B2_06_ORDER[1:] and q.snapshot()["pending_ollama"] == B2_06_ORDER[1:]
+            fake.online = True
+            events.clear()
+            resumed = await q.resume()
+        assert [r.node_id for r in resumed] == B2_06_ORDER[1:] and {r.status for r in resumed} == {"done"}
+        assert q.pending == [] and sorted(q.snapshot()["done"]) == sorted(B2_06_ORDER)
+
+
 # ======================================================================================= D. preflight & setup_env
 def _show(kind: str, *, dim: int = 768, ctx: int = 40960) -> dict:
     if kind == "embed":
@@ -350,7 +811,10 @@ class TestPreflight:
 class TestSetupEnvCli:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
+        import spire.llm.preflight as preflight_mod
+
         monkeypatch.setattr(setup_env, "detect_container_runtime", lambda: None)
+        monkeypatch.setattr(preflight_mod, "available_ram_gb", lambda: 30.0)   # host free RAM must not decide
         monkeypatch.setattr(setup_env, "LEDGER", tmp_path / "ledger.jsonl")
         for k in list(os.environ):
             if k.startswith(("OLLAMA", "QDRANT")):

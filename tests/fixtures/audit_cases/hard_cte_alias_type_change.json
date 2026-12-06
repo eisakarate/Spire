@@ -1,0 +1,17 @@
+{
+  "event_file": "06_status_to_int.sql",
+  "event_index": 0,
+  "candidate_node": "proc:dbo.usp_refreshstatusranking",
+  "expected_severity": "HARD_BREAK",
+  "expected_line_contains": "<> 'Closed'",
+  "source_file": "06_procedure_chains.sql",
+  "canned_response": {
+    "severity": "HARD_BREAK",
+    "confidence": 0.85,
+    "affected_lines": [
+      72
+    ],
+    "reason": "ls.CurrentStatus resolves through the RankedOrders and LatestStatus CTEs to dbo.Orders.Status, now INT; comparing it with 'Closed' raises a conversion error at run time.",
+    "suggested_tsql_fix": "WHERE ls.CurrentStatus <> 4"
+  }
+}
