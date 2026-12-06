@@ -4,7 +4,8 @@
 - B slicer, budget calibration and context-overflow retry (M7)
 - C AuditVerdict validation, stream extraction, failure handling and the audit queue (M7)
 - D preflight & setup_env (M0)
-- E degraded mode arrives with the API (M8); F live smoke tests.
+- E degraded mode through the API over fake services (M8)
+- F live smoke tests.
 """
 
 from __future__ import annotations
@@ -871,6 +872,124 @@ class TestSetupEnvCli:
         mock_ollama(ollama_mock)
         code, out = await self._run([], qdrant=memory_qdrant)
         assert "ollama.chat.num_ctx" in out and "<- yaml" in out and "status: ready" in out
+
+
+# ======================================================================================= E. degraded mode
+class TestDegradedMode:
+    """§9.7: with Ollama unreachable everything deterministic still works; recovery resumes and backfills."""
+
+    def _ingest(self, client):
+        from conftest import FIXTURES, upload
+
+        b1 = upload(client, 1, sorted((FIXTURES / "batch1").glob("*.sql")))
+        b2 = upload(client, 2, [FIXTURES / "batch2" / "00_full_migration.sql"])
+        return b1, b2
+
+    def test_offline_ingest_search_audit_then_recover(self, make_api, fixtures_dir, blast, batch1_graph):
+        from conftest import sse_events
+
+        from spire.graph.snapshot import hits_snapshot
+        from spire.llm.queue import order_nodes
+
+        client, fake = make_api(online=False)
+        assert client.get("/api/health").json()["ollama"] == "offline"
+        b1, b2 = self._ingest(client)
+        assert b1[-1][0] == "complete" and b2[-1][0] == "complete"
+
+        # embedding skipped, points stored as pending_embeddings
+        embed = next(d for n, d in b1 if n == "stage" and d["stage"] == "embed")
+        assert embed == {"stage": "embed", "status": "skipped", "reason": "ollama offline"}
+        index = next(d for n, d in b1 if n == "stage" and d["stage"] == "index")
+        assert index["status"] == "pending_embeddings" and index["pending"] == index["points"] == 25
+
+        # HITS and every blast radius equal the online golden data
+        state = client.app.state.spire
+        golden = json.loads((fixtures_dir / "expected" / "hits_scores.json").read_text(encoding="utf-8"))
+        snap = hits_snapshot(state.ws.sg)
+        assert all(snap[n] == pytest.approx(v, abs=1e-5) for n, v in golden.items())
+        expected = [ev for f in sorted((fixtures_dir / "expected").glob("b2_*.json"))
+                    for ev in json.loads(f.read_text(encoding="utf-8"))["events"]]
+        events = client.get("/api/events").json()["events"]
+        assert len(events) == len(expected) == 9
+        for ev, want in zip(events, expected, strict=True):
+            doc = client.get(f"/api/events/{ev['id']}/blast-radius").json()
+            hops: dict[str, list[str]] = {}
+            for bucket in doc["hops"].values():
+                for n in bucket:
+                    hops.setdefault(str(n["hop"]), []).append(n["node_id"])
+            assert {h: sorted(v) for h, v in hops.items()} == {h: sorted(v) for h, v in want["hops"].items()}
+            assert {b["node_id"]: b["reason"] for b in doc["blockers"]} == want["blockers"]
+
+        # exact and lexical search work; semantic is a 503 with a notice; hybrid falls back to lexical
+        exact = client.get("/api/search", params={"q": "dbo.usp_RunNightlyBatch", "mode": "exact"}).json()
+        assert exact["hits"][0]["node_id"] == "proc:dbo.usp_runnightlybatch"
+        lex = client.get("/api/search", params={"q": "loyalty tier discount", "mode": "lexical"}).json()
+        assert "func:dbo.fn_getcustomertierdiscount" in [h["node_id"] for h in lex["hits"][:3]]
+        sem = client.get("/api/search", params={"q": "loyalty discount", "mode": "semantic"})
+        assert sem.status_code == 503 and "unavailable" in sem.json()["notice"]
+        hyb = client.get("/api/search", params={"q": "loyalty discount"}).json()
+        assert hyb["mode"] == "lexical" and hyb["notice"]
+
+        # audit-all → every item pending_ollama, one pending_ollama{remaining} event, no HTTP chat calls
+        eid = events[-1]["id"]
+        r = client.post(f"/api/events/{eid}/audit-all")
+        ev = sse_events(client, f"/api/jobs/{r.json()['job_id']}/events")
+        names = [n for n, _ in ev]
+        assert names.count("pending_ollama") == 1 and "verdict" not in names
+        assert next(d for n, d in ev if n == "pending_ollama")["remaining"] == 10
+        assert ev[-1][1]["pending"] == 10 and fake.requests == []
+        q = client.get("/api/audit/queue").json()
+        assert q["counts"]["pending_ollama"] == 10 and q["ollama"] == "offline"
+        badges = [n["audit"] for b in client.get(f"/api/events/{eid}/blast-radius").json()["hops"].values()
+                  for n in b if n["audit"]]
+        assert badges and all(b["status"] == "pending_ollama" for b in badges)
+
+        # Ollama comes back: the poller tick (here: an explicit recheck) → ready, auto-resume, backfill
+        fake.online = True
+        rc = client.post("/api/health/ollama/recheck").json()
+        assert rc["status"] == "ready" and rc["resume_job"]
+        resumed = sse_events(client, f"/api/jobs/{rc['resume_job']}/events")
+        want = order_nodes(blast("06_status_to_int.sql"), batch1_graph)
+        assert [d["node_id"] for n, d in resumed if n == "verdict"] == want
+        assert resumed[-1] == ("complete", {"records": 10, "by_status": {"done": 10}, "pending": 0})
+        q = client.get("/api/audit/queue").json()
+        assert q["counts"]["pending_ollama"] == 0 and q["counts"]["done"] == 10
+        h = client.get("/api/health").json()
+        assert h["ollama"] == "ready" and h["pending_audits"] == 0 and h["pending_embeddings"] == 0
+        assert state.store.pending() == []
+        sem = client.get("/api/search", params={"q": "customer loyalty discount", "mode": "semantic"})
+        assert sem.status_code == 200 and sem.json()["hits"]
+
+    def test_manual_resume_without_auto_resume(self, make_api):
+        from conftest import sse_events
+
+        s = load_settings(env={}, dotenv_path=None, ollama__queue__auto_resume=False)
+        client, fake = make_api(online=False, settings=s)
+        self._ingest(client)
+        eid = client.get("/api/events").json()["events"][0]["id"]
+        sse_events(client, f"/api/jobs/{client.post(f'/api/events/{eid}/audit-all').json()['job_id']}/events")
+        pending = client.get("/api/audit/queue").json()["counts"]["pending_ollama"]
+        assert pending > 0
+        fake.online = True
+        rc = client.post("/api/health/ollama/recheck").json()
+        assert rc["status"] == "ready" and rc["resume_job"] is None       # no auto-resume
+        r = client.post("/api/audit/queue/resume")
+        assert r.status_code == 202 and r.json()["pending"] == pending
+        ev = sse_events(client, f"/api/jobs/{r.json()['job_id']}/events")
+        assert ev[-1][1]["pending"] == 0 and ev[-1][1]["by_status"] == {"done": pending}
+
+    def test_ollama_drops_mid_run(self, make_api):
+        """Online at preflight, offline during the run: the auditor's retries end in pending_ollama."""
+        from conftest import sse_events
+
+        s = load_settings(env={}, dotenv_path=None, ollama__queue__backoff_s=[0.0], ollama__queue__max_retries=1)
+        client, fake = make_api(settings=s)
+        self._ingest(client)
+        fake.online = False
+        eid = client.get("/api/events").json()["events"][-1]["id"]
+        ev = sse_events(client, f"/api/jobs/{client.post(f'/api/events/{eid}/audit-all').json()['job_id']}/events")
+        err = next(d for n, d in ev if n == "audit_error")
+        assert err["kind"] == "unavailable" and ev[-1][1]["pending"] == 10
 
 
 # ======================================================================================= F. live

@@ -90,3 +90,67 @@ def audit_cases():
     import json
 
     return {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted((FIXTURES / "audit_cases").glob("*.json"))}
+
+
+# --- API (M8) ---------------------------------------------------------------------------------------------
+def sse_events(client, url: str, method: str = "GET", **kw) -> list[tuple[str, dict]]:
+    """Read a whole SSE stream: ``[(event, data), ...]``."""
+    import json
+
+    out: list[tuple[str, dict]] = []
+    name = None
+    with client.stream(method, url, **kw) as r:
+        assert r.status_code == 200, r.read()
+        for line in r.iter_lines():
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                out.append((name, json.loads(line[6:])))
+    return out
+
+
+def upload(client, batch: int, paths, *, expect: int = 202) -> list[tuple[str, dict]]:
+    """POST files to ``/api/batches/{batch}`` and return the job's SSE events (or the error response)."""
+    files = [("files", (p.name, p.read_bytes(), "application/sql")) for p in paths]
+    r = client.post(f"/api/batches/{batch}", files=files)
+    assert r.status_code == expect, r.text
+    if expect != 202:
+        return r
+    return sse_events(client, f"/api/jobs/{r.json()['job_id']}/events")
+
+
+@pytest.fixture
+def make_api():
+    """``make_api(online=True, preflight=True, **state_kw)`` → ``(TestClient, FakeOllama)`` over fake services.
+
+    The poller is off (tests trigger ``POST /api/health/ollama/recheck``); the client is closed at teardown."""
+    import contextlib
+
+    from fastapi.testclient import TestClient
+
+    from spire.api.app import create_app
+    from spire.config import load_settings
+    from spire.llm.fake import FakeOllama
+
+    stack = contextlib.ExitStack()
+
+    def make(*, online: bool = True, preflight: bool = True, **kw):
+        fake = kw.pop("fake_ollama", None) or FakeOllama(online=online)
+        settings = kw.pop("settings", None) or load_settings(env={}, dotenv_path=None)
+        app = create_app(poll=False, preflight=False, settings=settings, fake=True, fake_ollama=fake, **kw)
+        client = stack.enter_context(TestClient(app))
+        if preflight:
+            assert client.post("/api/health/ollama/recheck").status_code == 200
+        return client, fake
+
+    yield make
+    stack.close()
+
+
+@pytest.fixture
+def loaded_api(make_api):
+    """An online fake-services API with the Batch 1 fixtures and the full migration ingested."""
+    client, fake = make_api()
+    upload(client, 1, sorted((FIXTURES / "batch1").glob("*.sql")))
+    upload(client, 2, [FIXTURES / "batch2" / "00_full_migration.sql"])
+    return client, fake

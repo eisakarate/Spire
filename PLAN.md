@@ -466,7 +466,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [ ] M8 · [ ] M9 · [ ] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [ ] M9 · [ ] M10
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 

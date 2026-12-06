@@ -12,6 +12,23 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-06 **M8 done.** `spire/api/`: `app.py` (`create_app(...)`; uvicorn target `spire.api.app:app` is built lazily), `state.py` (`AppState`: services, workspace, audits, health), `jobs.py` (replayable SSE jobs), `deps.py`, `routes_{health,ingest,search,impact,audit}.py`. Every §4.7 route exists. `tests/test_api_ui.py` group A (37 tests, fake services); `test_ollama_config.py` group E (3 tests). `pytest`: 631 passed.
+  - **Lifespan:** the preflight runs as a background task (startup never waits on Ollama). The health poller calls `refresh_ollama()` every `health_poll_s`. When Ollama becomes usable again it backfills `pending_embeddings` points and, with `auto_resume`, starts an `audit-resume` job.
+  - **Extra routes beyond §4.7:**
+    - `POST /api/health/ollama/recheck`: runs the poller tick on demand. Tests use it; it returns `resume_job`.
+    - `GET /api/jobs/{id}`, `GET /api/events/{id}`, `GET /api/events/{id}/audits`.
+    - Each blast-radius node carries an `audit` badge (status, severity, confidence) once audited.
+    - `/source?event_id=` returns the alias-resolved highlight lines.
+  - **Jobs** record every event and replay them from the start for each SSE client, so a late or reconnecting client sees the whole ordered stream (`complete` or `error` last). Parsing, graph and HITS run in `asyncio.to_thread`. A new Batch 1 resets the migration, radii and audit records; the audit cache is kept, since its keys include the prompt hash.
+  - **Degraded mode:**
+    - Qdrant unreachable at startup → an in-memory index, so exact and lexical search keep working (`qdrant: "memory"`).
+    - Ollama offline → embed stage `skipped (ollama offline)`, and points are stored as `pending_embeddings`.
+    - Audits get the auditor with `client=None`, so they park as `pending_ollama` at once instead of waiting out the backoff.
+    - `mode=semantic` answers 503 with the notice; hybrid falls back to lexical.
+    - One `AuditQueue` per audit-all job. Resume re-binds each queue's `emit` to the resume job. Audit-all and resume runs share a lock, so they never overlap.
+  - **Event ids** in the full migration are `00_full_migration:<line>`. b2_06 is `00_full_migration:25`, with the extra flag `target_renamed_earlier` (events are analysed against the Batch 1 baseline, so its radius equals the standalone one).
+  - **Live smoke** (real Ollama + Qdrant, throwaway collection, since dropped): Batch 1 ingest with embeddings 23 s (cold embed model). Semantic search for "nightly batch that ranks order status" ranks `usp_refreshstatusranking` first. A streamed `qwen3:8b` audit of it for b2_06 took 25 s → HARD_BREAK 0.99 on line 72 (`<> 'Closed'`), 1,238 prompt tokens.
+  - **Not done:** there is no `api`/`cascade` settings section (§9.1 mentions one; the routes use `cascade.py` defaults via query params). The workspace comes from `SPIRE_WORKSPACE` (default `default`). `GET /` serves a placeholder until M9 ships `static/`.
 - 2026-12-05 **M7 done.** `llm/schema.py` (`AuditRecord`, `parse_verdict` post-validation), `budget.py` (estimate, EMA `Calibrator` clamped 2.5–4.5 and persisted, overflow check), `slicer.py` (§9.4 keep set and degradation ladder), `prompts.py` (`PROMPT_VERSION = "audit-v1"`, three SQL parts plus Known facts), `stream_extract.py`, `auditor.py` (§9.5 failure policy, cache key), `queue.py` (priority, dedupe, `pending_ollama` and `resume`), `llm/fake.py` (`FakeOllama`, an `httpx.MockTransport` for tests and `SPIRE_FAKE_SERVICES`), `OllamaClient.chat_stream`. Six `tests/fixtures/audit_cases/*.json`. `test_ollama_config.py` groups B–C; `test_hybrid_auditor.py` groups C–D. `pytest`: 591 passed; `-m live`: 5 passed, 1 xfailed.
   - Notes moved here from PLAN.md on 2026-12-05 at the user's request; PLAN.md §7 keeps the tracker and a pointer.
   - **Validation policy:** a `confidence` outside [0, 1] is clamped with a warning (not rejected); an extra key, an unknown severity or a missing/empty `reason` is a schema violation (one retry with `num_predict × 1.5`, then `unparsed` keeping the heuristic). With `context_truncated`, confidence is capped at 0.6.
