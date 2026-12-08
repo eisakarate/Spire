@@ -27,10 +27,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "respx>=0.22"]
+e2e = ["playwright>=1.48"]    # then: python -m playwright install --only-shell chromium
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["spire*"]          # src/prototype is the frozen research code, not part of the package
+
+[tool.setuptools.package-data]
+spire = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

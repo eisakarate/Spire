@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spire</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header id="app-header">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">◆</span>
+      <h1>Spire</h1>
+      <span class="tagline">T-SQL change-impact cascade analyzer</span>
+    </div>
+    <nav id="main-nav" aria-label="Views">
+      <button type="button" class="nav-tab" data-view="ingest" aria-current="page">Ingest</button>
+      <button type="button" class="nav-tab" data-view="explore">Explore</button>
+      <button type="button" class="nav-tab" data-view="cascade">Cascade</button>
+    </nav>
+    <div id="status-bar">
+      <span id="qdrant-pill" class="pill" data-status="unknown" title="Vector index">Qdrant …</span>
+      <button type="button" id="ollama-pill" class="pill" data-status="unknown"
+              title="Click to re-check Ollama now">Ollama …</button>
+      <button type="button" id="resume-audits" class="btn btn-accent" hidden>Resume audits</button>
+      <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Toggle light / dark theme">◐</button>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- ============================================================ Ingest -->
+    <section id="view-ingest" class="view" aria-labelledby="ingest-title">
+      <h2 id="ingest-title" class="view-title">Ingest</h2>
+      <div class="dropzones">
+        <div id="drop-batch1" class="dropzone" data-batch="1" tabindex="0" role="button"
+             aria-describedby="drop-batch1-help">
+          <h3>Batch 1 · baseline schema</h3>
+          <p id="drop-batch1-help">Drop the <code>.sql</code> files of the current database here, or press Enter to browse.</p>
+          <input type="file" id="file-batch1" accept=".sql" multiple hidden>
+          <ol id="stages-batch1" class="stages" aria-live="polite"></ol>
+        </div>
+        <div id="drop-batch2" class="dropzone" data-batch="2" tabindex="0" role="button"
+             aria-describedby="drop-batch2-help" aria-disabled="true">
+          <h3>Batch 2 · migration</h3>
+          <p id="drop-batch2-help">Drop the migration script(s) after Batch 1 is loaded.</p>
+          <input type="file" id="file-batch2" accept=".sql" multiple hidden>
+          <ol id="stages-batch2" class="stages" aria-live="polite"></ol>
+        </div>
+      </div>
+      <div id="count-chips" class="chips" aria-label="Catalog counts"></div>
+      <div id="ingest-summary" class="summary-grid"></div>
+      <ul id="ingest-warnings" class="warnings"></ul>
+    </section>
+
+    <!-- ============================================================ Explore -->
+    <section id="view-explore" class="view" aria-labelledby="explore-title" hidden>
+      <h2 id="explore-title" class="view-title">Search &amp; explore</h2>
+      <form id="search-form" role="search">
+        <div class="search-row">
+          <label class="sr-only" for="search-q">Search objects</label>
+          <input id="search-q" type="search" placeholder="Search objects, e.g. “nightly batch that ranks order status”  ( / )"
+                 autocomplete="off" maxlength="500">
+          <label class="sr-only" for="search-mode">Search mode</label>
+          <select id="search-mode">
+            <option value="hybrid">Hybrid</option>
+            <option value="exact">Exact</option>
+            <option value="lexical">Lexical</option>
+            <option value="semantic">Semantic</option>
+          </select>
+          <button type="submit" class="btn btn-accent">Search</button>
+        </div>
+        <div class="filter-row">
+          <fieldset id="search-types">
+            <legend>Types</legend>
+            <label><input type="checkbox" value="TABLE"> Table</label>
+            <label><input type="checkbox" value="VIEW"> View</label>
+            <label><input type="checkbox" value="PROC"> Proc</label>
+            <label><input type="checkbox" value="FUNC"> Function</label>
+            <label><input type="checkbox" value="TRIGGER"> Trigger</label>
+            <label><input type="checkbox" value="SYNONYM"> Synonym</label>
+          </fieldset>
+          <fieldset id="search-flags">
+            <legend>Flags</legend>
+            <label><input type="checkbox" value="select_star"> SELECT *</label>
+            <label><input type="checkbox" value="dynamic_sql"> Dynamic SQL</label>
+            <label><input type="checkbox" value="schemabound"> Schemabound</label>
+            <label><input type="checkbox" value="insert_exec"> INSERT…EXEC</label>
+            <label><input type="checkbox" value="positional_insert"> Positional INSERT</label>
+          </fieldset>
+        </div>
+      </form>
+      <p id="search-notice" class="notice" hidden></p>
+      <div class="explore-grid">
+        <ol id="search-results" class="result-list" aria-label="Search results"></ol>
+        <article id="node-card" class="panel" aria-live="polite">
+          <p class="placeholder">Select a result to see its card, call tree and related objects.</p>
+        </article>
+      </div>
+      <template id="tpl-node-card">
+        <header class="card-head"></header>
+        <dl class="facts"></dl>
+        <section class="call-section">
+          <h4>Call tree</h4>
+          <div id="call-tree" class="tree"></div>
+        </section>
+        <section>
+          <h4>Related objects</h4>
+          <ul id="related" class="related"></ul>
+        </section>
+        <section>
+          <h4>Definition</h4>
+          <div id="node-source" class="code"></div>
+        </section>
+      </template>
+    </section>
+
+    <!-- ============================================================ Cascade -->
+    <section id="view-cascade" class="view" aria-labelledby="cascade-title" hidden>
+      <h2 id="cascade-title" class="view-title sr-only">Cascade</h2>
+      <div class="cascade-layout">
+        <nav id="event-list" aria-label="Migration events">
+          <p class="placeholder">Upload a migration (Batch 2) to list its events.</p>
+        </nav>
+        <div id="cascade-main">
+          <div id="event-header" class="panel">
+            <p class="placeholder">Select an event.</p>
+          </div>
+          <form id="radius-params" class="params">
+            <label>Max hops <input id="param-hops" type="number" min="1" max="10" value="4"></label>
+            <label>Decay <input id="param-decay" type="number" min="0.05" max="1" step="0.05" value="0.6"></label>
+            <label><input id="param-data" type="checkbox"> Data paths</label>
+            <span class="legend" aria-label="Path kinds">
+              <span class="pk pk-schema">◆</span> schema
+              <span class="pk pk-data">⇢</span> data
+              <span class="pk pk-call">↑</span> call
+            </span>
+            <button type="button" id="audit-all" class="btn btn-accent" disabled>Audit all</button>
+            <span id="audit-progress" class="muted" aria-live="polite"></span>
+          </form>
+          <div id="blocker-strip" class="strip strip-blocker" aria-label="Blockers"></div>
+          <div id="info-strip" class="strip strip-info" aria-label="Info"></div>
+          <div class="hops">
+            <section class="hop-col" aria-labelledby="hop-1-title">
+              <h3 id="hop-1-title">Hop 1</h3>
+              <div id="hop-1" class="hop-cards"></div>
+            </section>
+            <section class="hop-col" aria-labelledby="hop-2-title">
+              <h3 id="hop-2-title">Hop 2</h3>
+              <div id="hop-2" class="hop-cards"></div>
+            </section>
+            <section class="hop-col" aria-labelledby="hop-3-title">
+              <h3 id="hop-3-title">Hop 3+</h3>
+              <div id="hop-3" class="hop-cards"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <aside id="inspector" class="drawer" aria-labelledby="inspector-title" hidden>
+        <header class="drawer-head">
+          <div>
+            <h3 id="inspector-title">Inspector</h3>
+            <p id="inspector-sub" class="muted"></p>
+          </div>
+          <button type="button" id="inspector-close" class="btn btn-ghost" aria-label="Close inspector">✕</button>
+        </header>
+        <section id="audit-panel" class="panel">
+          <div class="audit-head">
+            <span id="audit-badge" class="badge" data-sev="none">Not audited</span>
+            <span id="heuristic-badge" class="badge badge-outline"></span>
+            <label class="meter-label">Confidence
+              <meter id="confidence" min="0" max="1" low="0.4" high="0.75" optimum="1" value="0"></meter>
+              <span id="confidence-value" class="muted">–</span>
+            </label>
+            <span class="spacer"></span>
+            <button type="button" id="run-audit" class="btn btn-accent">Audit</button>
+            <button type="button" id="refresh-audit" class="btn">Re-audit</button>
+          </div>
+          <p id="audit-meta" class="muted"></p>
+          <p id="reason" class="reason" aria-live="polite"></p>
+          <p id="slice-notice" class="notice" hidden></p>
+          <div id="fix-box" hidden>
+            <div class="fix-head"><h4>Suggested fix</h4>
+              <button type="button" id="copy-fix" class="btn">Copy</button></div>
+            <pre id="fix" class="code-block"></pre>
+          </div>
+        </section>
+        <div class="side-by-side">
+          <section>
+            <h4>Batch 2 statement</h4>
+            <pre id="stmt-pane" class="code-block"></pre>
+          </section>
+          <section>
+            <h4>Candidate definition <span class="legend-inline"><span class="hl-ref">resolved ref</span>
+              <span class="hl-affected">affected</span></span></h4>
+            <div id="source-pane" class="code"></div>
+          </section>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

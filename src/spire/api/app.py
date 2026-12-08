@@ -84,7 +84,7 @@ def create_app(*, poll: bool = True, preflight: bool = True, **state_kw: Any) ->
         page = STATIC_DIR / "index.html"
         if page.is_file():
             return FileResponse(page)
-        return HTMLResponse("<!doctype html><title>Spire</title><p>Spire API is running; the UI ships in M9. "
+        return HTMLResponse("<!doctype html><title>Spire</title><p>Spire API is running, but the UI files are missing. "
                             "See <a href='/docs'>/docs</a>.</p>")
 
     if STATIC_DIR.is_dir():

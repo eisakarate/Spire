@@ -1,8 +1,12 @@
 """API (and, from M9, UI) tests — PLAN.md §8.3-D.
 
 Group A runs the FastAPI app in-process (``TestClient``) over fake services: in-memory Qdrant, the hash
-embedder (via ``FakeOllama``'s ``/api/embed``) and the canned ``FakeOllama`` chat. Groups B (static UI) and C
-(Playwright E2E) land with M9.
+embedder (via ``FakeOllama``'s ``/api/embed``) and the canned ``FakeOllama`` chat. Group B checks the static UI
+files (landmark ids, light/dark CSS, no external URLs, API paths the script calls exist). Group C (``e2e``
+marker) drives the UI in headless Chromium with Playwright against a uvicorn server over the same fakes:
+
+    pip install -e ".[e2e]" && python -m playwright install --only-shell chromium
+    pytest -m e2e
 """
 
 from __future__ import annotations
@@ -345,3 +349,278 @@ class TestHealth:
         with pytest.raises(_Stop):
             await _poller(S(), 15.0, sleep)
         assert ticks == [15.0] * 4 and len(calls) == 3
+
+
+# --- B: static UI ------------------------------------------------------------------------------------------
+STATIC = Path(__file__).resolve().parents[1] / "src" / "spire" / "static"
+LANDMARKS = [
+    "app-header", "main-nav", "status-bar", "ollama-pill", "qdrant-pill", "resume-audits", "theme-toggle",
+    "view-ingest", "drop-batch1", "drop-batch2", "file-batch1", "file-batch2", "stages-batch1", "stages-batch2",
+    "count-chips", "view-explore", "search-form", "search-q", "search-mode", "search-types", "search-flags",
+    "search-results", "node-card", "call-tree", "related", "view-cascade", "event-list", "event-header",
+    "audit-all", "blocker-strip", "info-strip", "hop-1", "hop-2", "hop-3", "inspector", "audit-badge",
+    "confidence", "reason", "slice-notice", "fix", "copy-fix", "stmt-pane", "source-pane", "toast",
+]
+
+
+class TestStaticUI:
+    def test_served_files(self, make_api):
+        client, _ = make_api(preflight=False)
+        r = client.get("/")
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+        assert '<html lang="en">' in r.text and "/static/app.js" in r.text and "/static/styles.css" in r.text
+        for name, ctype in (("app.js", "javascript"), ("styles.css", "text/css")):
+            res = client.get(f"/static/{name}")
+            assert res.status_code == 200 and ctype in res.headers["content-type"]
+            assert res.content == (STATIC / name).read_bytes()
+
+    def test_landmark_ids_unique(self):
+        import re
+
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        ids = re.findall(r'\bid="([^"]+)"', html)
+        assert len(ids) == len(set(ids)), "duplicate ids"
+        missing = [i for i in LANDMARKS if i not in ids]
+        assert not missing
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        used = set(re.findall(r'\$\("#([\w-]+)', js))
+        assert used <= set(ids), f"app.js selects unknown ids: {sorted(used - set(ids))}"
+
+    def test_css_light_and_dark(self):
+        css = (STATIC / "styles.css").read_text(encoding="utf-8")
+        assert "@media (prefers-color-scheme: dark)" in css
+        assert ':root[data-theme="dark"]' in css and ':root:not([data-theme="light"])' in css
+        for var in ("--bg", "--text", "--hard", "--soft", "--fp", "--pending", "--hl-ref", "--hl-affected"):
+            assert css.count(f"{var}:") >= 3, var          # light, dark (media), dark (toggle)
+        assert ":focus-visible" in css and "prefers-reduced-motion" in css
+
+    def test_no_external_urls(self):
+        import re
+
+        for name in ("index.html", "styles.css", "app.js"):
+            text = (STATIC / name).read_text(encoding="utf-8")
+            assert not re.search(r"https?://|//cdn|@import|url\(", text), name
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        assert re.findall(r'<script[^>]*src="([^"]+)"', html) == ["/static/app.js"]
+        assert re.findall(r'<link[^>]*href="([^"]+)"', html) == ["/static/styles.css"]
+
+    def test_script_calls_existing_routes(self, make_api):
+        """Every ``/api/...`` path literal in app.js matches a route of the app (template parts as wildcards)."""
+        import re
+
+        client, _ = make_api(preflight=False)
+        routes = [re.compile("^" + re.sub(r"\{[^}]+\}", "[^/]+", p) + "$")
+                  for p in client.get("/openapi.json").json()["paths"] if p.startswith("/api/")]
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        paths = set(re.findall(r'[`"](/api/[^`"?]*)', js))
+        assert len(paths) >= 12
+        for p in paths:
+            probe = re.sub(r"\$\{[^}]+\}", "1", p)        # "1" also fits the literal /api/batches/1
+            assert any(r.match(probe) for r in routes), p
+
+    def test_no_html_injection(self):
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            assert sink not in js, sink
+
+
+# --- C: browser E2E (Playwright, fake services) ------------------------------------------------------------
+@pytest.fixture(scope="module")
+def ui_server():
+    """uvicorn on a free port over fake services; the FakeOllama answers the CTE alias case with its canned
+    verdict (which carries a suggested fix) and can be switched offline by the test."""
+    pytest.importorskip("playwright.sync_api")
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from spire.api.app import create_app
+    from spire.config import load_settings
+    from spire.llm.fake import FakeOllama
+
+    case = json.loads((FIXTURES / "audit_cases" / "hard_cte_alias_type_change.json").read_text(encoding="utf-8"))
+    fake = FakeOllama(responses={case["candidate_node"]: case["canned_response"]}, delay_s=0.005)
+    app = create_app(poll=False, preflight=True, settings=load_settings(env={}, dotenv_path=None), fake=True,
+                     fake_ollama=fake)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not server.started:
+        assert time.monotonic() < deadline, "uvicorn did not start"
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}", fake, case
+    server.should_exit = True
+    thread.join(10)
+
+
+@pytest.fixture(scope="module")
+def ui(ui_server):
+    from playwright.sync_api import sync_playwright
+
+    url, fake, case = ui_server
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:  # noqa: BLE001
+            pytest.skip(f"chromium not installed ({e}); run: python -m playwright install --only-shell chromium")
+        ctx = browser.new_context(permissions=["clipboard-read", "clipboard-write"], base_url=url)
+        page = ctx.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.goto("/")
+        page.wait_for_selector("body[data-ready=true]")
+        yield page, fake, case, errors
+        browser.close()
+
+
+def _card(page, hop: int, node: str):
+    return page.locator(f'#hop-{hop} .impact-card[data-node="{node}"]')
+
+
+@pytest.mark.e2e
+class TestBrowserE2E:
+    """PLAN.md §8.3-D group C, steps 1–8, in order on one page."""
+
+    def test_1_upload_batch1_chips(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        expect(page.locator("#ollama-pill")).to_have_attribute("data-status", "ready", timeout=10_000)
+        expect(page.locator("#drop-batch2")).to_have_attribute("aria-disabled", "true")
+        page.set_input_files("#file-batch1", [str(p) for p in BATCH1])
+        expect(page.locator("#stages-batch1 .stage", has_text="complete")).to_be_visible(timeout=20_000)
+        expect(page.locator('#count-chips [data-key="tables"]')).to_have_text("7 tables")
+        expect(page.locator('#count-chips [data-key="procs"]')).to_have_text("10 procs")
+        expect(page.locator('#count-chips [data-key="synonyms"]')).to_have_text("2 synonyms")
+        stages = page.locator("#stages-batch1 .stage").all_inner_texts()
+        assert [s.split(" ")[0] for s in stages[:8]] == ["split", "catalog", "resolve", "lineage", "graph", "hits",
+                                                         "embed", "index"]
+        expect(page.locator("#drop-batch2")).to_have_attribute("aria-disabled", "false")
+        expect(page.locator("#ingest-summary")).to_contain_text("orders")
+
+    def test_2_full_migration_nine_events(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        page.set_input_files("#file-batch2", str(FULL))
+        expect(page.locator("#view-cascade")).to_be_visible(timeout=20_000)
+        expect(page.locator(".event-item")).to_have_count(9)
+        assert page.locator(".event-item").evaluate_all("els => els.map(e => e.dataset.event)") == FULL_IDS
+
+    def test_3_drop_loyaltytier(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        page.click(f'.event-item[data-event="{FULL_IDS[0]}"]')
+        expect(page.locator("#blocker-strip .chip")).to_have_count(2)
+        expect(page.locator("#blocker-strip")).to_contain_text("fn_getcustomertierdiscount")
+        expect(_card(page, 3, "proc:dbo.usp_runnightlyorderetl")).to_be_visible()
+        expect(_card(page, 3, "proc:dbo.usp_archiveclosedorders")).to_be_visible()
+        expect(page.locator('.impact-card[data-node="proc:dbo.usp_getcustomerstatusreport"]')).to_have_count(0)
+
+    def test_4_status_to_int_paths(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        page.click(f'.event-item[data-event="{B2_06}"]')
+        expect(page.locator("#blocker-strip .chip")).to_have_count(2)
+        nightly = _card(page, 2, NIGHTLY)
+        report = _card(page, 2, "proc:dbo.usp_getcustomerstatusreport")
+        expect(nightly.locator(".pk-call")).to_be_visible()
+        expect(report.locator(".pk-data")).to_be_visible()
+        expect(page.locator(f'.impact-card[data-node="{WRITE_AUDIT}"]')).to_have_count(0)
+        tip = _card(page, 1, REFRESH).locator(".breadcrumb").get_attribute("title")
+        assert "CurrentStatus ← o.Status" in tip and "o → dbo.orders" in tip
+
+    def test_5_inspector_streams_audit(self, ui):
+        from playwright.sync_api import expect
+
+        page, _, case, _ = ui
+        src = FIXTURES / "batch1" / case["source_file"]
+        cte_line = _line_of(src, "o.Status AS CurrentStatus")
+        closed_line = _line_of(src, "<> 'Closed'")
+        _card(page, 1, REFRESH).click()
+        expect(page.locator("#inspector")).to_be_visible()
+        for line in (cte_line, closed_line):
+            expect(page.locator(f'#source-pane .code-line.hl-ref[data-line="{line}"]')).to_be_visible()
+        assert "o.Status → dbo.orders.status" in page.locator(
+            f'#source-pane .code-line[data-line="{cte_line}"]').get_attribute("title")
+        expect(page.locator("#stmt-pane")).to_contain_text("ALTER COLUMN Status INT")
+        expect(page.locator("#audit-badge")).to_have_text("Hard break", timeout=15_000)
+        expect(page.locator("#reason")).to_have_text(case["canned_response"]["reason"])
+        expect(page.locator("#confidence-value")).to_have_text("85%")
+        expect(page.locator(f'#source-pane .code-line.hl-affected[data-line="{closed_line}"]')).to_be_visible()
+        expect(_card(page, 1, REFRESH).locator(".audit-badge")).to_contain_text("Hard break")
+        page.click("#copy-fix")
+        expect(page.locator("#copy-fix")).to_have_text("Copied")
+        assert page.evaluate("navigator.clipboard.readText()") == case["canned_response"]["suggested_tsql_fix"]
+        page.keyboard.press("Escape")
+        expect(page.locator("#inspector")).to_be_hidden()
+
+    def test_6_explorer_call_tree(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        page.click('.nav-tab[data-view="explore"]')
+        page.select_option("#search-mode", "exact")
+        page.fill("#search-q", "dbo.usp_RunNightlyBatch")
+        page.press("#search-q", "Enter")
+        page.click(f'.result[data-node="{NIGHTLY}"]')
+        tree = page.locator("#call-tree")
+        expect(tree).to_contain_text("usp_processorderbatch")
+        expect(tree).to_contain_text("usp_getordersbystatus")      # nested callee
+        expect(tree).to_contain_text("@laststatus→@last")
+        expect(tree).to_contain_text("in TRY")
+
+    def test_7_dynamic_sql_filter(self, ui):
+        from playwright.sync_api import expect
+
+        page, *_ = ui
+        page.fill("#search-q", "")
+        page.check('#search-flags input[value="dynamic_sql"]')
+        expect(page.locator(".result")).to_have_count(1)
+        expect(page.locator(".result")).to_have_attribute("data-node", "proc:dbo.usp_searchcustomers")
+        page.uncheck('#search-flags input[value="dynamic_sql"]')
+
+    def test_8_offline_pending_then_resume(self, ui):
+        from playwright.sync_api import expect
+
+        page, fake, _, errors = ui
+        fake.online = False
+        page.click("#ollama-pill")
+        expect(page.locator("#ollama-pill")).to_have_attribute("data-status", "offline")
+        page.click('.nav-tab[data-view="ingest"]')
+        page.set_input_files("#file-batch1", [str(p) for p in BATCH1])
+        expect(page.locator("#stages-batch1 .stage", has_text="complete")).to_be_visible(timeout=20_000)
+        expect(page.locator('#stages-batch1 [data-stage="embed"]')).to_contain_text("skipped")
+        page.set_input_files("#file-batch2", str(FULL))
+        expect(page.locator(".event-item")).to_have_count(9, timeout=20_000)
+        page.click(f'.event-item[data-event="{B2_06}"]')
+        expect(_card(page, 1, REFRESH)).to_be_visible()
+        n_cards = page.locator(".impact-card").count()
+        assert n_cards == 10
+        page.click("#audit-all")
+        expect(page.locator('.audit-badge[data-sev="pending_ollama"]')).to_have_count(n_cards, timeout=15_000)
+        expect(page.locator(".audit-badge").first).to_have_text("Pending Ollama")
+        expect(page.locator(".heuristic")).to_have_count(n_cards)          # the heuristic badge stays
+        expect(page.locator("#resume-audits")).to_be_visible(timeout=10_000)
+        order = [x["node_id"] for x in page.evaluate("fetch('/api/audit/queue').then(r => r.json())")[
+            "pending_ollama"]]
+        assert len(order) == n_cards
+
+        fake.online = True
+        page.click("#resume-audits")
+        expect(page.locator(".impact-card[data-audit-seq]")).to_have_count(n_cards, timeout=20_000)
+        expect(page.locator('.audit-badge[data-sev="pending_ollama"]')).to_have_count(0)
+        expect(page.locator("#ollama-pill")).to_have_attribute("data-status", "ready")
+        seq = page.locator(".impact-card").evaluate_all(
+            "els => els.map(e => [e.dataset.node, Number(e.dataset.auditSeq)])")
+        assert [n for n, _ in sorted(seq, key=lambda x: x[1])] == order    # highest priority first
+        expect(page.locator("#resume-audits")).to_be_hidden(timeout=10_000)
+        assert errors == []
