@@ -1,39 +1,113 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file guides Claude Code (claude.ai/code) when it works in this repository.
 
 ## Project
 
-Spire is a document search engine based on the **Co-HITS** algorithm (a continuation of a master's research project in Graph Algorithms). It is a proof of concept: a document corpus becomes a weighted document–keyword bipartite graph, Co-HITS ranks documents and expands the query keywords, and a one-mode projection of the top results produces a document–document graph.
+Spire is a **T-SQL change-impact cascade analyzer**. It takes a baseline schema (Batch 1: `.sql` files) and a
+migration (Batch 2) and builds a dependency graph from sqlglot ASTs. For each migration event it reports:
 
-README goals: author wiki/citations; let the corpus engine take a custom `lexicon`; possibly a `*.sql` DDL parser (pushdown-automaton FSM) to extract database entities; better Co-HITS parameterization.
+- **blockers**: objects that make the migration statement itself fail
+- a **blast radius**: impacted objects by hop, labelled with how the impact arrives:
+  - `schema` (column reads, directly or through views, functions, CTEs and aliases)
+  - `data` (values flowing through temp/staging tables)
+  - `call` (a callee proc breaks)
 
-## Running
+A local LLM (Ollama `qwen3:8b`) audits each candidate. Qdrant provides hybrid search. A FastAPI backend serves a
+vanilla JS UI.
 
-There is no build system, test suite, linter or package layout. Everything lives in `src/prototype/` as flat scripts that import each other by bare module name (`from graph import Graph`), so **run them from inside `src/prototype/`**:
+- **[PLAN.md](PLAN.md)** is the design spec: parsing rules §3, contracts and graph schema §4, cascade and blocker
+  rules §5, fixtures and expected outcomes §8, Ollama configuration §9. Read the relevant section before changing
+  behaviour.
+- `archive/prototype/` is the original Co-HITS document search prototype. It is frozen and nothing imports it,
+  except one regression test that loads `co_hits.py` by path.
+
+## Commands
+
+Windows with Git Bash or PowerShell; the virtualenv is `.venv`. Run tools through the venv's Python:
 
 ```sh
-pip install -r Requirements.txt     # at the repo root (capital R)
-cd src/prototype
-python main.py                      # full pipeline on the 20-newsgroups dataset
-python one_mode.py                  # small demo; expects test_files/doc{1,2,3}.txt (not committed)
-python graph.py                     # graph class smoke test
+.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~640 tests, no services)
+.venv/Scripts/python -m pytest -q tests/test_cascade_engine.py -k "b2_06"   # a subset
+.venv/Scripts/python -m pytest -m integration    # needs Qdrant on :6333
+.venv/Scripts/python -m pytest -m live           # needs Ollama + qwen3:8b + nomic-embed-text
+.venv/Scripts/python -m pytest -m e2e            # Playwright; needs the e2e extra + chromium headless shell
+.venv/Scripts/python -m spire analyze tests/fixtures/batch1 -m tests/fixtures/batch2/06_status_to_int.sql
+.venv/Scripts/python -m scripts.setup_env [--pull-models] [--warmup] [--json]   # preflight, exit 0/1/2
+SPIRE_FAKE_SERVICES=1 .venv/Scripts/python -m uvicorn spire.api.app:app       # UI over fakes
 ```
 
-- Needs Python 3.12+ (`main.py` nests double quotes inside an f-string).
-- The first run downloads NLTK data (`stopwords`, `punkt`, `punkt_tab`) and scikit-learn's 20-newsgroups dataset. `WordNetLemmatizer` also needs the `wordnet` corpus, which the code does not download: run `python -c "import nltk; nltk.download('wordnet')"` if lemmatization fails.
-- Experiments are set up by editing module-level variables at the top of `main.py` (`categories`/`eval_index`, `query`/`query_index`, `custom_lambda`, `apply_additional_cleanup`); the commented-out alternatives there are earlier evaluation runs.
-- Outputs (`test_json_*.json`, `qryStat_*.json`, `omp_*.json`, `one_mode_projection_*.png`) go next to `main.py`; `co_hits.py` writes `new_keywords_<query>.json` to the **current working directory**. `*.json` and `*.png` are gitignored as test data.
+- `pyproject.toml` `addopts` deselects the `integration`, `live`, `e2e` and `sqlserver` markers. Tests whose
+  service is unreachable skip themselves.
+- Set `PYTHONIOENCODING=utf-8` when printing output that contains `→`, `◆` and similar characters; the Windows
+  console otherwise garbles or rejects them.
+- To run anything against the real Qdrant without touching `spire_objects`, set
+  `QDRANT_COLLECTION=<throwaway>` and delete that collection afterwards.
 
-## Architecture (pipeline in `main.py`)
+## Architecture (`src/spire/`)
 
-1. **Parsing — `parsedocs.py`.** `file_parse_engine` holds the NLTK config (English stop words plus a few extras, punctuation, lemmatizer) and readers for `.txt`/`.md`/`.docx`. `file_detail` is the per-document record: `tokenize_text()` fills `token_info` (`{lemma: count}`, alphabetic tokens longer than 2 chars) and sets `file_id` to the SHA-512 of the text. `main.py` skips `load_text()` and injects newsgroup text straight into `fd.text`. `file_search.py` is an older standalone copy of this module that runs on import against a hard-coded local path; `main.py` does not use it.
-2. **Co-HITS — `co_hits.py`.** `convert_json_to_adjacency_matrix` builds the docs × keywords weight matrix `W` (pure Python lists, keywords sorted alphabetically). `calculate_cohits` row-normalizes `W` for doc→keyword (`W_u`) and column-normalizes it for keyword→doc (`W_v`), seeds query keywords with 1.0, and iterates `x = (1-λ)x₀ + λ·W_vᵀy`, `y = (1-λ)y₀ + λ·W_uᵀx` for `cnt_iteration` rounds. It returns `(doc_id→score, keyword→score, metrics)`. Document scores are keyed by `file_id` (the hash); `main.py` maps them back to file names.
-3. **One-mode projection — `one_mode.py`.** Restricts the corpus to the top docs and keywords, builds bipartite edge records with `visualize_graph.To_bipartite_graph`, and connects every pair of documents that share a keyword with weight `Σ w_a·w_b`. It returns an undirected `graph.Graph` with file names as node labels.
-4. **Output — `graph_generator.generate_graph_as_png`** (networkx + matplotlib PNG) and JSON dumps. `visualize_graph.graph_as_png` (plotly HTML of the full bipartite graph) is commented out in `main.py`, and it expects dicts, not `file_detail` objects.
+The pipeline, in the order the API's Batch 1 job runs it:
 
-`graph.py` is a hand-written graph library (`Graph`/`Node`/`Edge` adjacency dicts, `GraphMatrix`, clustering coefficient, neighborhood subgraph) used for the projection result. Edges are keyed by neighbor index, so there is one edge per neighbor; undirected graphs store both directions, and code that updates a weight must update both. `graph.py` prints `"skipped"` whenever it is imported.
+1. **`sql/`: parsing and lineage.**
+   - `batching.split_go_batches` splits files on `GO` and keeps file-absolute line numbers.
+   - `catalog` (pass 1) is the **only place nodes come from**.
+   - `rewrite` + `symbols` normalize synonyms, TVF calls, locals and `inserted`/`deleted`, then resolve every
+     alias to a canonical catalog id.
+   - `lineage`, `functions`, `procedures`, `local_relations` and `dynamic_sql` produce reads, writes and
+     derivations.
+   - `batch1_loader.load_batch1` orchestrates all of this. `batch2_extractor` turns the migration into
+     `MutationEvent`s against a rolling catalog.
+2. **`graph/`: the graph and the cascade.**
+   - `builder` produces a `SpireGraph` (a `networkx.MultiDiGraph`). The edge key is the edge kind, and **edges
+     point provider → consumer**.
+   - `ranking` computes HITS on the dependency view, and holds the Co-HITS port.
+   - `blockers` runs before the BFS in `cascade`, which yields a `BlastRadius` (hops, paths, severity,
+     flags, resolved refs).
+3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search), the Ollama embedder, and in-memory
+   fakes.
+4. **`llm/`**: everything that talks to Ollama.
+   - `ollama_client` is an async httpx client. `payloads` is **the only place request bodies are built**.
+   - `preflight` holds the health, model and dimension checks.
+   - `slicer` + `budget` fit the candidate definition into the context window. `prompts` builds the prompt
+     (`PROMPT_VERSION`) and its Known facts.
+   - `stream_extract` emits `severity` early, then `reason_delta`.
+   - `auditor` handles retries, failure statuses and the cache. `queue` holds the priority queue and
+     pending/resume.
+   - `fake.FakeOllama` is a mock transport with canned verdicts and an `online` switch.
+5. **`api/`**: the FastAPI layer.
+   - `create_app(...)`; `app` is built lazily for uvicorn.
+   - `state.AppState` holds the services, the workspace and the audit records. `jobs` holds the replayable SSE
+     jobs.
+   - `routes_*` hold the routes.
+   - The lifespan runs the preflight and the health poller in the background, so startup never waits on Ollama.
+6. **`static/`**: `index.html`, `styles.css`, `app.js`. These are plain files: no build step, no external URLs,
+   and DOM built with `h()`, never `innerHTML` (a test enforces this).
 
-Serialization convention: domain objects expose `encode_for_json()` and are dumped with `json.dumps(..., default=lambda x: x.encode_for_json())`; `Graph` uses `graph.graph_to_dict`.
+`config.py` holds the Pydantic settings. Precedence is kwargs > env > `.env` > `config/ollama.yaml` > defaults,
+and `describe()` reports where each value came from.
 
-Performance: Co-HITS uses dense nested Python loops (O(iterations × docs × keywords)), and `main.py` caps the corpus at about 5000 documents.
+## Invariants and conventions
+
+- **Node ids are canonical**: lowercased, unquoted, schema defaulting to `dbo`, with kind prefixes such as
+  `table:`, `column:`, `proc:`, `ocol:dbo.p.rs1.col` and `temp:##x`. Resolution never creates nodes: anything
+  outside the pass-1 catalog goes to `unresolved_refs`. `test_no_phantom_nodes` guards this.
+- **Call impact flows callee → caller only.** `exec_by` edges point from callee to caller.
+- **sqlglot is pinned** (`sqlglot==30.37.0`), and `TestSqlglotContract` locks the AST shapes the parser relies
+  on. Upgrading it means re-running that group and fixing what moved.
+- **Expected results are hand-authored.** `tests/fixtures/expected/b2_*.json` and `batch1_catalog.json` come from
+  the PLAN.md §8 tables. Do not regenerate them to make a test pass. Only `hits_scores.json` is generated, with
+  `pytest --update-golden`; review its diff.
+- **Ollama request bodies come only from `llm/payloads.py`.** `think`, `keep_alive` and `format` are top-level
+  `/api/chat` fields, not `options`. Changing a prompt or the verdict schema means bumping `PROMPT_VERSION`,
+  which is part of the audit cache key.
+- **API tests use fakes.** `tests/conftest.py` provides `make_api(online=..., preflight=...)` and `loaded_api`
+  fixtures. They turn the poller off; trigger `POST /api/health/ollama/recheck` instead.
+- **Line endings.** On Windows, `Path.write_text` writes CRLF. When scripting edits, prefer
+  `write_bytes(s.encode())` or the Edit tool. Git normalizes line endings (`core.autocrlf=true`).
+- `*.json` and `*.png` are gitignored, except `tests/fixtures/**/*.json`.
+
+## Project notes
+
+- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M10, all done).
+- Decisions, measurements and gotchas per milestone go in
+  [claud_processing_notes.md](claud_processing_notes.md), newest first. PLAN.md only gets the tick.

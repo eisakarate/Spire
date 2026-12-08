@@ -30,7 +30,7 @@ ETL = "proc:dbo.usp_runnightlyorderetl"
 ARCHIVE = "proc:dbo.usp_archiveclosedorders"
 WRITE_AUDIT = "proc:dbo.usp_writeauditentry"
 TIER_FN = "func:dbo.fn_getcustomertierdiscount"
-PROTOTYPE = Path(__file__).resolve().parents[1] / "src" / "prototype" / "co_hits.py"
+PROTOTYPE = Path(__file__).resolve().parents[1] / "archive" / "prototype" / "co_hits.py"
 
 PHANTOMS = {"o", "o2", "s", "b", "t", "os", "ls", "r", "sub", "ship", "rankedorders", "lateststatus",
             "#temporders", "#batch", "#dir", "#staging", "@processed", "@result"}

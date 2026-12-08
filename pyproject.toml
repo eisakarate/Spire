@@ -31,7 +31,7 @@ e2e = ["playwright>=1.48"]    # then: python -m playwright install --only-shell 
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["spire*"]          # src/prototype is the frozen research code, not part of the package
+include = ["spire*"]          # the frozen research prototype lives in archive/prototype
 
 [tool.setuptools.package-data]
 spire = ["static/*"]
