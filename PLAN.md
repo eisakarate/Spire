@@ -536,7 +536,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M15** Graph-view & vector-map API | `api/graph_view.py` (payload + Mermaid), `vector/projection.py` (PCA, k-means, coupling), routes, `vector_map` settings | api_ui groups D–E (§11.4) |
 | **M16** Graph & vector UI | `static/vendor/` (Cytoscape.js + cytoscape-svg + MANIFEST), Cards / Graph / Vector map tabs, layouts, encodings, filters, inspector sync, SVG/PNG/Mermaid export | api_ui group B additions; E2E steps 10–11; manual checklist |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [ ] M11 · [ ] M12 · [ ] M13 · [ ] M14 · [ ] M15 · [ ] M16
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [ ] M12 · [ ] M13 · [ ] M14 · [ ] M15 · [ ] M16
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 

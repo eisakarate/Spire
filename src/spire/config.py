@@ -23,7 +23,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
@@ -33,6 +33,8 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PrivateAttr, fiel
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_YAML = REPO_ROOT / "config" / "ollama.yaml"
 DEFAULT_DOTENV = REPO_ROOT / ".env"
+DEFAULT_CODE_EXCLUDES = ("**/bin/**", "**/obj/**", "**/.venv*/**", "**/node_modules/**", "**/__pycache__/**",
+                         "**/Migrations/**", "**/migrations/**")
 
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+(\.\d+)?(ms|s|m|h))$")
 
@@ -210,9 +212,30 @@ class QdrantSettings(_Strict):
     collection: str = "spire_objects"
 
 
+class CodeSettings(_Strict):
+    """Application-code scanning (PLAN.md §10.1)."""
+
+    languages: list[Literal["csharp", "python"]] = Field(default_factory=lambda: ["csharp", "python"])
+    exclude_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_CODE_EXCLUDES))
+    extra_exclude_globs: list[str] = Field(default_factory=list)      # SPIRE_CODE_EXCLUDE, appended
+    max_file_bytes: int = Field(default=2 * 1024 * 1024, gt=0)
+
+    @field_validator("languages", "exclude_globs", "extra_exclude_globs", mode="before")
+    @classmethod
+    def _csv(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [x.strip() for x in v.split(",") if x.strip()]
+        return v
+
+    @property
+    def excludes(self) -> list[str]:
+        return [*self.exclude_globs, *self.extra_exclude_globs]
+
+
 class AppSettings(_Strict):
     ollama: OllamaSettings = Field(default_factory=OllamaSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
+    code: CodeSettings = Field(default_factory=CodeSettings)
 
     # populated by load_settings(); private attribute, excluded from validation/serialisation
     _provenance: dict[str, str] = PrivateAttr(default_factory=dict)
@@ -249,6 +272,9 @@ FLAT_ENV_ALIASES: dict[str, str] = {
     "OLLAMA_AUTO_PULL": "ollama.auto_pull",
     "QDRANT_URL": "qdrant.url",
     "QDRANT_COLLECTION": "qdrant.collection",
+    "SPIRE_CODE_EXCLUDE": "code.extra_exclude_globs",
+    "SPIRE_CODE_LANGUAGES": "code.languages",
+    "SPIRE_CODE_MAX_FILE_BYTES": "code.max_file_bytes",
 }
 _NESTED_PREFIXES = ("OLLAMA__", "QDRANT__")
 

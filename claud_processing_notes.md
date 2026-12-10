@@ -12,6 +12,31 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-09 **M11 done.** Application-code scanners in `src/spire/code/` (47 new tests in `tests/test_app_code_scanner.py`; 684 pass in total).
+  - **Modules:**
+    - `models.py`: `AppNode`, `AppRef` (merging duplicate edges keeps the strongest evidence), `AppModel`, `CodeStatement`.
+    - `sources.py`: discovery with exclude globs and the size limit; Python module ids come from the nearest non-package directory, so `tests/fixtures/app/python/order_service.py` is `order_service`.
+    - `embedded_sql.py`: pieces, normalization, line map, ODBC `{CALL}`, `query_refs`.
+    - `linker.py`: catalog lookups shared by both scanners. It is the one module added beyond the §2 list.
+    - `csharp_scanner.py`, `python_scanner.py`, `app_loader.scan_app`.
+  - **Wiring:**
+    - `load_batch1` routes `.cs` / `.py` files and directories to the scanners and fills `Batch1Model.app`, which stays `None` without app files. The SQL results do not change.
+    - The graph builder does not read `Batch1Model.app` yet (M12).
+  - **Settings:** `code` section with `SPIRE_CODE_EXCLUDE` (appended), `SPIRE_CODE_LANGUAGES` and `SPIRE_CODE_MAX_FILE_BYTES`. Pinned `tree-sitter==0.27.0` and `tree-sitter-c-sharp==0.24.0` (cp314 Windows wheels).
+  - **Embedded SQL:**
+    - It goes through `Analyzer.analyze_text` with a `ProgramContext(program=__app__, dynamic=<name holes>)` and a line-map callback, so lines in `.cs` / `.py` files come out of the existing lineage code unchanged.
+    - When the next piece starts on a later source line, a newline is inserted between literal pieces (outside SQL quotes), so implicit concatenation keeps per-line positions (`open_orders` status → lines 37 and 38).
+  - **Gotchas:**
+    - The `Analyzer`'s catalog attribute is `.cat`.
+    - tree-sitter puts a file-scoped namespace *beside* the classes, not around them, so the namespace is tracked while walking the siblings.
+    - `string_literal` has `string_literal_content` and `escape_sequence` children, but `verbatim_string_literal` is a leaf.
+    - An anonymous object's members are flat tokens, split on `,` and `=`.
+    - A Python implicit concatenation is one `ast.Constant`, so the source segment is re-tokenized to recover each piece's line.
+  - **Fixture facts:** all of the expected graph facts in PLAN.md §10.6 hold on the fixtures.
+  - **Choices:**
+    - `positional_args` is None when every argument is named, and 0 for a call with no arguments.
+    - Reader and row heuristics only bind result-set columns of procedures the same method or function runs. Columns of text queries are already edges at 0.85.
+    - C# convention properties that the catalog lacks are skipped. Python columns are unresolved in that case, because SQLAlchemy would select them.
 - 2026-12-09 **PLAN.md extended (docs only).** §10 application code (C# via tree-sitter-c-sharp, Python via `ast`; `app_*` edges always SQL → app so SQL outcomes are unchanged; fixtures `OrderRepository.cs` / `order_service.py`; expected `app_b2_*.json` for b2_01/03/05c/06) as M11–M14, and §11 visual blast-radius graph (`/graph-view` + Mermaid, vendored Cytoscape.js) and vector map (`/vector-map`, numpy PCA + k-means, degraded notice) as M15–M16. Edits also touch Context, §2, §4.1–4.8, §5.1, §7, §8.0.
 - 2026-12-07 **M10 done.** Docs and archive; all milestones M0–M10 ticked.
   - `README.md` rewritten for the analyzer: what it reports, how it works, requirements, getting started (install, tests, `setup_env`), a CLI example with real output, the web app, the configuration table, test markers, layout and limitations.

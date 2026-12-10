@@ -50,3 +50,8 @@ ollama:
 qdrant:
   url: http://localhost:6333
   collection: spire_objects
+
+code:                           # application-code scanning (PLAN.md §10.1)
+  languages: [csharp, python]
+  max_file_bytes: 2097152       # larger files are skipped with a warning
+  # exclude_globs: defaults are bin/, obj/, .venv*/, node_modules/, __pycache__/, Migrations/, migrations/

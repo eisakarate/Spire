@@ -7,14 +7,18 @@
                         result sets / output params / dynamic SQL), resolved in two passes so inherited
                         ``#temp`` relations and ``##global`` temps link up;
 - ``flags``             token-based ``ProgramFlags`` per program id (synonym-aware);
-- ``expression_links``  computed columns / CHECK / DEFAULT expressions with their column refs and UDF calls.
+- ``expression_links``  computed columns / CHECK / DEFAULT expressions with their column refs and UDF calls;
+- ``app``               C# / Python application code linked to the catalog (§10, ``spire.code``), scanned last.
+
+Items are ``SqlSourceFile``s, ``CodeSource``s, or paths: ``.cs`` / ``.py`` files and directories are routed
+to the application scanners (``spire.code.sources.discover``); any other file is read as T-SQL.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from spire.sql.batching import SqlSourceFile
 from spire.sql.catalog import Catalog, build_catalog
@@ -23,6 +27,11 @@ from spire.sql.functions import CatalogLink, catalog_expression_links
 from spire.sql.identifiers import ocol_id, parse_object_name
 from spire.sql.lineage import Analyzer, ProgramLineage
 from spire.sql.procedures import CallSite
+
+if TYPE_CHECKING:
+    from spire.code.models import AppModel
+    from spire.code.sources import CodeSource
+    from spire.config import CodeSettings
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,7 @@ class Batch1Model:
     flags: dict[str, ProgramFlags] = field(default_factory=dict)           # by program id
     expression_links: list[CatalogLink] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    app: AppModel | None = None
 
     def program(self, ref: str) -> ProgramLineage:
         """By id (``proc:dbo.x``) or by name (``dbo.x`` / ``[dbo].[X]``)."""
@@ -92,12 +102,31 @@ class Batch1Model:
         return out
 
 
-def _sources(items: Iterable[SqlSourceFile | str | Path]) -> list[SqlSourceFile]:
-    return [s if isinstance(s, SqlSourceFile) else SqlSourceFile.read(Path(s)) for s in items]
+def _route(items: Iterable[SqlSourceFile | CodeSource | str | Path], code: CodeSettings | None,
+           ) -> tuple[list[SqlSourceFile], list[CodeSource], list[str]]:
+    from spire.code.sources import CodeSource, discover
+
+    sql: list[SqlSourceFile] = []
+    app: list[CodeSource] = []
+    warnings: list[str] = []
+    for it in items:
+        if isinstance(it, SqlSourceFile):
+            sql.append(it)
+        elif isinstance(it, CodeSource):
+            app.append(it)
+        elif Path(it).is_dir() or Path(it).suffix.lower() in (".cs", ".py"):
+            found = discover([it], code)
+            sql += [SqlSourceFile.read(p) for p in found.sql]
+            app += found.code
+            warnings += found.warnings
+        else:
+            sql.append(SqlSourceFile.read(Path(it)))
+    return sql, app, warnings
 
 
-def load_batch1(items: Iterable[SqlSourceFile | str | Path]) -> Batch1Model:
-    sources = _sources(items)
+def load_batch1(items: Iterable[SqlSourceFile | CodeSource | str | Path], *,
+                code: CodeSettings | None = None) -> Batch1Model:
+    sources, app_sources, route_warnings = _route(items, code)
     catalog = build_catalog(sources)
     analyzer = Analyzer(catalog)
     model = Batch1Model(catalog, analyzer, analyzer.analyze_all())
@@ -114,6 +143,12 @@ def load_batch1(items: Iterable[SqlSourceFile | str | Path]) -> Batch1Model:
         model.warnings += [f"{pid}: {w}" for w in pl.warnings]
         model.warnings += [f"{pid}:{s.line}: {w}" for s in pl.statements for w in s.warnings]
     model.expression_links = catalog_expression_links(catalog)
+    model.warnings += route_warnings
+    if app_sources:
+        from spire.code.app_loader import scan_app
+
+        model.app = scan_app(model, app_sources, code)
+        model.warnings += model.app.warnings
     return model
 
 
