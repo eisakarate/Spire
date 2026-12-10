@@ -1,4 +1,7 @@
-"""Search: ``GET /api/search?q=&mode=&types=&func_types=&flags=&limit=`` (PLAN.md §4.7, §9.7).
+"""Search: ``GET /api/search?q=&mode=&types=&languages=&func_types=&flags=&limit=`` (PLAN.md §4.7, §9.7).
+
+``types`` takes the SQL object types and the application ones (``CS_CLASS``, ``CS_METHOD``, ``PY_MODULE``,
+``PY_CLASS``, ``PY_FUNC``); ``languages`` is a comma list of ``sql``, ``csharp``, ``python``.
 
 ``mode`` is ``hybrid`` (default), ``exact``, ``lexical`` or ``semantic``. Exact mode also matches synonyms
 and returns their target. Without embeddings (Ollama offline) hybrid falls back to lexical with a
@@ -12,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from spire.vector.qdrant_store import SearchFilters
+from spire.vector.qdrant_store import OBJECT_TYPES, SearchFilters
 
 from .deps import get_state
 from .state import AppState
@@ -27,14 +30,18 @@ def _csv(v: str | None) -> list[str]:
 
 @router.get("/search")
 async def search(q: str = Query("", max_length=500), mode: str = "hybrid", types: str | None = None,
-                 func_types: str | None = None, flags: str | None = None,
+                 languages: str | None = None, func_types: str | None = None, flags: str | None = None,
                  limit: int = Query(10, ge=1, le=100), state: AppState = Depends(get_state)) -> Any:
     state.require_batch1()
     if mode not in MODES:
         raise HTTPException(422, f"mode must be one of {', '.join(MODES)}")
     try:
-        filters = SearchFilters(types=_csv(types), func_types=_csv(func_types), flags=_csv(flags))
-        filters.conditions()          # validates flag names
+        filters = SearchFilters(types=_csv(types), languages=_csv(languages), func_types=_csv(func_types),
+                                flags=_csv(flags))
+        filters.conditions()          # validates flag and language names
+        unknown = {t.upper() for t in filters.types} - set(OBJECT_TYPES.values())
+        if unknown:
+            raise ValueError(f"unknown object type: {', '.join(sorted(unknown))}")
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
     if state.store.vector_size() is None:

@@ -63,8 +63,10 @@ class TestIngestion:
         client, _ = make_api()
         ev = upload(client, 1, BATCH1)
         stages = [d["stage"] for n, d in ev if n == "stage"]
-        assert stages == ["split", "catalog", "resolve", "lineage", "graph", "hits", "embed", "index"]
+        assert stages == ["split", "catalog", "resolve", "lineage", "scan_code", "graph", "hits", "embed", "index"]
         assert ev[-1][0] == "complete"
+        scan = next(d for n, d in ev if n == "stage" and d["stage"] == "scan_code")
+        assert scan["status"] == "skipped" and scan["reason"] == "no application files"
         counts = next(d for n, d in ev if n == "counts")
         golden = json.loads((fixtures_dir / "expected" / "batch1_catalog.json").read_text(encoding="utf-8"))
         assert counts["tables"] == len(golden["tables"]) == 7
@@ -351,6 +353,120 @@ class TestHealth:
         assert ticks == [15.0] * 4 and len(calls) == 3
 
 
+# --- A (M14): application code through the API ------------------------------------------------------------
+APP_DIR = FIXTURES / "app"
+APP_FILES = [(p.relative_to(FIXTURES).as_posix(), p) for p in sorted(APP_DIR.rglob("*")) if p.suffix in (".cs", ".py")]
+COUNT_SHIPPED = "cs_method:SpireSales.Data.OrderRepository.CountShipped"
+MARK_SHIPPED = "py_function:order_service.mark_shipped"
+CS_ORDER = "cs_class:SpireSales.Data.Order"
+
+
+@pytest.fixture
+def app_api(make_api, tmp_path):
+    """Batch 1 = the SQL fixtures + ``tests/fixtures/app/**`` (relative names, plus an excluded EF migration),
+    Batch 2 = the full migration. Returns ``(client, fake, batch 1 events, upload response)``."""
+    client, fake = make_api()
+    mig = tmp_path / "Init.cs"
+    mig.write_text("public class Init { void Up() { var s = \"DROP TABLE dbo.Orders\"; } }", encoding="utf-8")
+    files = [*BATCH1, *APP_FILES, ("app/csharp/Migrations/Init.cs", mig)]
+    r = client.post("/api/batches/1", files=[("files", (n, p.read_bytes(), "text/plain"))
+                                              for n, p in [x if isinstance(x, tuple) else (x.name, x) for x in files]])
+    assert r.status_code == 202, r.text
+    ev = sse_events(client, f"/api/jobs/{r.json()['job_id']}/events")
+    assert ev[-1][0] == "complete", ev[-1]
+    assert upload(client, 2, [FULL])[-1][0] == "complete"
+    return client, fake, ev, r.json()
+
+
+class TestAppApi:
+    def test_mixed_upload_stages_counts_and_skips(self, app_api):
+        _, _, ev, resp = app_api
+        assert resp["skipped"] == [{"file": "app/csharp/Migrations/Init.cs", "reason": "excluded"}]
+        assert "app/csharp/OrderRepository.cs" in resp["files"] and "app/python/order_service.py" in resp["files"]
+        stages = [d["stage"] for n, d in ev if n == "stage"]
+        assert stages == ["split", "catalog", "resolve", "lineage", "scan_code", "graph", "hits", "embed", "index"]
+        scan = next(d for n, d in ev if n == "stage" and d["stage"] == "scan_code")
+        assert (scan["files"], scan["objects"], scan["refs"]) == (2, 21, 62)
+        assert any("Migrations/Init.cs" in d.get("message", "") for n, d in ev if n == "warning")
+        counts = ev[-1][1]["counts"]
+        assert counts["code_files"] == 2
+        assert (counts["cs_classes"], counts["cs_methods"]) == (4, 7)
+        assert (counts["py_modules"], counts["py_classes"], counts["py_functions"]) == (1, 2, 7)
+        assert counts["app_edges"] == 62
+        assert counts["tables"] == 7 and counts["procs"] == 10              # the SQL side is unchanged
+        index = next(d for n, d in ev if n == "stage" and d["stage"] == "index")
+        assert index["objects"] == 25 + 21
+
+    def test_sql_only_counts_have_zero_app(self, loaded_api):
+        client, _ = loaded_api
+        counts = client.get("/api/summary").json()["counts"]
+        assert counts["tables"] == 7
+        assert counts["code_files"] == counts["cs_methods"] == counts["py_functions"] == counts["app_edges"] == 0
+
+    @pytest.mark.parametrize("case", ["js", "app_only", "batch2_cs"])
+    def test_rejections(self, make_api, tmp_path, case):
+        client, _ = make_api()
+        if case == "js":
+            js = tmp_path / "util.js"
+            js.write_text("export {}", encoding="utf-8")
+            r = upload(client, 1, [*BATCH1, js], expect=415)
+            assert "util.js" in r.json()["detail"] and ".cs" in r.json()["detail"]
+        elif case == "app_only":
+            r = upload(client, 1, APP_FILES, expect=400)
+            assert ".sql" in r.json()["detail"]
+        else:
+            upload(client, 1, BATCH1)
+            r = upload(client, 2, [APP_FILES[0]], expect=415)
+            assert "only .sql" in r.json()["detail"]
+
+    def test_search_languages_and_app_types(self, app_api):
+        client, *_ = app_api
+        py = client.get("/api/search", params={"languages": "python"}).json()["hits"]
+        assert py and {h["payload"]["language"] for h in py} == {"python"}
+        cs = client.get("/api/search", params={"languages": "csharp", "types": "CS_METHOD"}).json()["hits"]
+        assert COUNT_SHIPPED in {h["node_id"] for h in cs}
+        assert {h["payload"]["object_type"] for h in cs} == {"CS_METHOD"}
+        sql = client.get("/api/search", params={"languages": "sql", "types": "PROC"}).json()["hits"]
+        assert sql and all(h["node_id"].startswith("proc:") for h in sql)
+        funcs = client.get("/api/search", params={"types": "PY_FUNC"}).json()["hits"]
+        assert MARK_SHIPPED in {h["node_id"] for h in funcs}
+        assert client.get("/api/search", params={"languages": "java"}).status_code == 422
+        assert client.get("/api/search", params={"types": "NOPE"}).status_code == 422
+
+    def test_app_node_card(self, app_api):
+        client, *_ = app_api
+        card = client.get(f"/api/nodes/{COUNT_SHIPPED}").json()
+        assert card["kind"] == "cs_method" and card["language"] == "csharp"
+        assert card["file_path"] == "app/csharp/OrderRepository.cs"
+        assert card["parent"] == "cs_class:SpireSales.Data.OrderRepository"
+        assert set(card["framework_tags"]) == {"ado_net"}
+        assert card["payload"]["object_type"] == "CS_METHOD" and card["payload"]["language"] == "csharp"
+        py = client.get(f"/api/nodes/{MARK_SHIPPED}").json()
+        assert py["language"] == "python" and py["parent"] == "py_module:order_service"
+
+    def test_blast_radius_languages_and_app_source(self, app_api):
+        client, *_ = app_api
+        nodes = _nodes(client.get(f"/api/events/{B2_06}/blast-radius").json())
+        assert nodes[COUNT_SHIPPED]["language"] == "csharp" and nodes[COUNT_SHIPPED]["hop"] == 1
+        assert nodes[MARK_SHIPPED]["language"] == "python" and nodes[MARK_SHIPPED]["path_kind"] == "app"
+        assert nodes[CS_ORDER]["severity"] == "hard"
+        assert nodes[REFRESH]["language"] == "sql"
+        src = client.get(f"/api/nodes/{COUNT_SHIPPED}/source", params={"event_id": B2_06}).json()
+        where = _line_of(APP_DIR / "csharp" / "OrderRepository.cs", "WHERE o.Status = 'Shipped'")
+        assert src["language"] == "csharp" and where == 70
+        assert where in {h["line"] for h in src["highlights"]}
+        assert {ln["n"] for ln in src["lines"]} >= {where}
+
+    def test_sql_radius_unchanged_by_app_code(self, app_api, loaded_api):
+        app_client, *_ = app_api
+        sql_client, _ = loaded_api
+        for ev_id in FULL_IDS:
+            with_app = _nodes(app_client.get(f"/api/events/{ev_id}/blast-radius").json())
+            sql_only = _nodes(sql_client.get(f"/api/events/{ev_id}/blast-radius").json())
+            sql_part = {k: (v["hop"], v["severity"]) for k, v in with_app.items() if v["language"] == "sql"}
+            assert sql_part == {k: (v["hop"], v["severity"]) for k, v in sql_only.items()}, ev_id
+
+
 # --- B: static UI ------------------------------------------------------------------------------------------
 STATIC = Path(__file__).resolve().parents[1] / "src" / "spire" / "static"
 LANDMARKS = [
@@ -360,6 +476,9 @@ LANDMARKS = [
     "search-results", "node-card", "call-tree", "related", "view-cascade", "event-list", "event-header",
     "audit-all", "blocker-strip", "info-strip", "hop-1", "hop-2", "hop-3", "inspector", "audit-badge",
     "confidence", "reason", "slice-notice", "fix", "copy-fix", "stmt-pane", "source-pane", "toast",
+    # M14: application code
+    "folder-batch1", "pick-folder-batch1", "search-languages", "app-fix-box", "app-fix-title", "app-fix",
+    "copy-app-fix", "app-fix-caution",
 ]
 
 
@@ -499,8 +618,8 @@ class TestBrowserE2E:
         expect(page.locator('#count-chips [data-key="procs"]')).to_have_text("10 procs")
         expect(page.locator('#count-chips [data-key="synonyms"]')).to_have_text("2 synonyms")
         stages = page.locator("#stages-batch1 .stage").all_inner_texts()
-        assert [s.split(" ")[0] for s in stages[:8]] == ["split", "catalog", "resolve", "lineage", "graph", "hits",
-                                                         "embed", "index"]
+        assert [s.split(" ")[0] for s in stages[:9]] == ["split", "catalog", "resolve", "lineage", "scan_code",
+                                                         "graph", "hits", "embed", "index"]
         expect(page.locator("#drop-batch2")).to_have_attribute("aria-disabled", "false")
         expect(page.locator("#ingest-summary")).to_contain_text("orders")
 
@@ -623,4 +742,53 @@ class TestBrowserE2E:
             "els => els.map(e => [e.dataset.node, Number(e.dataset.auditSeq)])")
         assert [n for n, _ in sorted(seq, key=lambda x: x[1])] == order    # highest priority first
         expect(page.locator("#resume-audits")).to_be_hidden(timeout=10_000)
+        assert errors == []
+
+    def test_9_app_code_badges_and_highlighting(self, ui, tmp_path_factory):
+        """Folder upload of Batch 1 with ``tests/fixtures/app/**``; b2_06 Hop 1 shows C# and Py badges and the
+        inspector on CountShipped shows highlighted C# with the WHERE line marked."""
+        import shutil
+
+        from playwright.sync_api import expect
+
+        page, _, _, errors = ui
+        root = tmp_path_factory.mktemp("upload") / "spire-sales"
+        shutil.copytree(FIXTURES / "batch1", root / "db")
+        shutil.copytree(APP_DIR, root / "app")
+        (root / "README.txt").write_text("not uploaded: filtered on the client", encoding="utf-8")
+        page.click('.nav-tab[data-view="ingest"]')
+        page.set_input_files("#folder-batch1", str(root))
+        expect(page.locator("#stages-batch1 .stage", has_text="complete")).to_be_visible(timeout=20_000)
+        expect(page.locator('#stages-batch1 [data-stage="scan_code"]')).to_contain_text("21 objects")
+        expect(page.locator('#count-chips [data-key="cs_methods"]')).to_have_text("7 C# methods")
+        expect(page.locator('#count-chips [data-key="py_functions"]')).to_have_text("7 Py functions")
+        expect(page.locator('#count-chips [data-key="tables"]')).to_have_text("7 tables")
+        page.set_input_files("#file-batch2", str(FULL))
+        expect(page.locator(".event-item")).to_have_count(9, timeout=20_000)
+        page.click(f'.event-item[data-event="{B2_06}"]')
+        hop1 = page.locator("#hop-1")
+        expect(hop1.locator('.lang-badge[data-lang="csharp"]').first).to_have_text("C#")
+        expect(hop1.locator('.lang-badge[data-lang="python"]').first).to_have_text("Py")
+        expect(_card(page, 1, COUNT_SHIPPED).locator(".pk-app")).to_be_visible()
+        expect(_card(page, 1, REFRESH).locator(".lang-badge")).to_have_count(0)     # SQL cards carry no badge
+        _card(page, 1, COUNT_SHIPPED).click()
+        expect(page.locator("#inspector")).to_be_visible()
+        where = page.locator('#source-pane .code-line.hl-ref[data-line="70"]')
+        expect(where).to_be_visible()
+        expect(where).to_contain_text("WHERE o.Status = 'Shipped'")
+        expect(page.locator("#source-pane")).to_have_attribute("data-lang", "csharp")
+        kws = page.locator("#source-pane .tok-kw").all_inner_texts()
+        assert {"public", "int", "using", "new", "return"} <= set(kws)
+        expect(page.locator("#source-pane .tok-str").first).to_be_visible()
+        page.keyboard.press("Escape")
+        page.click('.nav-tab[data-view="explore"]')
+        page.fill("#search-q", "")
+        page.check('#search-languages input[value="python"]')
+        expect(page.locator(f'.result[data-node="{MARK_SHIPPED}"]')).to_be_visible()
+        n = page.locator(".result").count()
+        expect(page.locator('.result .lang-badge[data-lang="python"]')).to_have_count(n)
+        page.click(f'.result[data-node="{MARK_SHIPPED}"]')
+        expect(page.locator("#node-card .facts")).to_contain_text("app/python/order_service.py")
+        expect(page.locator("#node-card .facts")).to_contain_text("order_service")
+        page.uncheck('#search-languages input[value="python"]')
         assert errors == []

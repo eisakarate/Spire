@@ -12,6 +12,33 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-09 **M14 done.** App API, UI and docs. Default suite 728 passed; `-m e2e` 9 passed (new step 9).
+  - **Ingest** (`routes_ingest.py`): Batch 1 accepts `.sql/.cs/.py` (415 otherwise; Batch 2 stays `.sql` only).
+    App files keep their relative upload name as `file_path`; Python module ids walk up uploaded `__init__.py`
+    packages. Excluded / disabled-language / oversized app files are skipped and reported (`skipped` in the 202
+    body plus a job `warning`); a Batch 1 without `.sql` gets 400. SQL files keep only the base name, so the
+    expected SQL results do not depend on how they were uploaded.
+  - **Stages**: `scan_code` is always emitted after `lineage` (`status: skipped`, `reason: no application files`
+    on SQL-only uploads), so the exact-stage-list assertions in the API test and E2E step 1 now include it.
+    Counts add `code_files`, `cs_classes`, `cs_methods`, `py_modules`, `py_classes`, `py_functions`, `app_edges`
+    (the UI hides those chips when 0). Fixture numbers: 21 app objects, 62 app edges, 46 indexed objects.
+  - **Search**: `languages=` filter; unknown `types` / `languages` are now 422 instead of an empty result.
+  - **Source**: `/api/nodes/{id}/source` returns `language`; app-node highlights come from the `app_*` in-edges
+    from affected/path nodes (CountShipped → line 70), not from `resolved_refs`.
+  - **UI**: folder picker (`webkitdirectory`, client-side filter to `.sql/.cs/.py`, `webkitRelativePath` as the
+    upload name); `#search-languages`; app types; `C#`/`Py` `.lang-badge` on cards, results and node card;
+    `‹›` path icon; app facts (language, frameworks, role, parent, file, signature); `#app-fix-box` with its
+    own `app_fix_unparsed` caution. The dropzone click handler now ignores clicks on inner inputs/buttons
+    (otherwise the folder button also opened the file picker).
+  - **Highlighting**: `tokenizeLines` tokenizes the whole text, then splits it by line, so verbatim C# strings,
+    triple-quoted Python and block comments keep their class across lines. Checked in Node that every fixture
+    round-trips exactly. Gotcha: a Python heredoc with `r'''…'''` broke on the JS regex for `'''`; the regexes
+    use `'{3}` / `"{3}` instead.
+  - E2E step 9 uploads a temp folder (`db/*.sql` + `app/**` + a README the client filters out) through
+    `#folder-batch1`; Playwright 1.65 `set_input_files` accepts a directory. The results list briefly shows the
+    previous search, so the test waits on a specific result before counting badges.
+  - Docs: README (app code in the overview, CLI example, UI, `SPIRE_CODE_*` settings, limitations) and
+    CLAUDE.md (`code/`, app graph rules, the invariant, the tokenizer).
 - 2026-12-09 **M13 done.** Qdrant indexing and cross-language LLM audit for app code (PLAN.md §4.5,
   §10.5). 719 tests pass (16 more). Live: the 3 app `audit_cases` pass (majority of 3). The 6 SQL cases are
   unchanged under `audit-v2` (5 pass, `fp_dynamic_search` still xfails). Qdrant integration: 4 pass.

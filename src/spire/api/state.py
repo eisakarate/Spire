@@ -5,8 +5,8 @@ One ``AppState`` per process holds the services and one workspace:
 - **services**: an ``OllamaClient`` (over the real server or, with ``SPIRE_FAKE_SERVICES=1``, the in-process
   ``FakeOllama``) and a ``QdrantStore``. If Qdrant is unreachable at startup the store falls back to an
   in-memory client, so exact and lexical search keep working (``qdrant: "memory"`` in health).
-- **workspace**: the Batch 1 model, graph and HITS scores, the Batch 2 events, memoized blast radii, and
-  every audit record.
+- **workspace**: the Batch 1 model (with its C# / Python application code, §10), graph and HITS scores,
+  the Batch 2 events, memoized blast radii, and every audit record.
 
 Ollama is optional everywhere (§9.7). Ingestion, HITS, blockers and blast radii never touch it. Embedding is
 skipped and the points are stored as ``pending_embeddings``, audits come back ``pending_ollama``, and
@@ -27,7 +27,8 @@ from typing import Any
 from spire.config import AppSettings, load_settings, normalize_model_name
 from spire.graph.builder import build_graph
 from spire.graph.cascade import DECAY, MAX_HOPS, BlastRadius, blast_radius
-from spire.graph.model import SpireGraph
+from spire.code.sources import CodeSource
+from spire.graph.model import APP_EDGES, APP_KINDS, SpireGraph
 from spire.graph.ranking import rank_graph
 from spire.graph.snapshot import _jsonable
 from spire.llm.auditor import Auditor, Emit
@@ -72,6 +73,7 @@ def _jsonify(d: dict) -> dict:
 class Workspace:
     name: str = "default"
     sources1: list[SqlSourceFile] = field(default_factory=list)
+    code1: list[CodeSource] = field(default_factory=list)
     model: Batch1Model | None = None
     sg: SpireGraph | None = None
     counts: dict[str, int] = field(default_factory=dict)
@@ -211,10 +213,15 @@ class AppState:
             self.auditor.model_digest = r.digests.get(r.resolved_audit_model, "")
 
     # ------------------------------------------------------------------ ingestion
-    async def ingest_batch1(self, job: Job, sources: list[SqlSourceFile]) -> dict[str, Any]:
+    async def ingest_batch1(self, job: Job, sources: list[SqlSourceFile], code: list[CodeSource] | None = None,
+                            skipped: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        code = list(code or [])
         batches = sum(len(split_go_batches(s).batches) for s in sources)
-        await job.emit("stage", {"stage": "split", "files": len(sources), "batches": batches})
-        model = await asyncio.to_thread(load_batch1, sources)
+        await job.emit("stage", {"stage": "split", "files": len(sources), "batches": batches,
+                                 "code_files": len(code)})
+        for sk in skipped or []:
+            await job.emit("warning", {"message": f"{sk['file']}: skipped ({sk['reason']})"})
+        model = await asyncio.to_thread(load_batch1, [*sources, *code], code=self.settings.code)
         cat = model.catalog
         await job.emit("stage", {"stage": "catalog", "tables": len(cat.tables),
                                  "programs": len(cat.programs), "synonyms": len(cat.synonyms)})
@@ -222,6 +229,14 @@ class AppState:
         await job.emit("stage", {"stage": "resolve", "programs": len(model.programs), "unresolved": unresolved})
         await job.emit("stage", {"stage": "lineage", "statements": sum(len(pl.statements)
                                                                          for pl in model.programs.values())})
+        app = model.app
+        if app:
+            kinds = Counter(n.kind for n in app.nodes.values())
+            await job.emit("stage", {"stage": "scan_code", "files": len(code), "objects": len(app.nodes),
+                                     "refs": len(app.refs), **{k: kinds.get(k, 0) for k in sorted(APP_KINDS)}})
+        else:
+            await job.emit("stage", {"stage": "scan_code", "status": "skipped",
+                                     "reason": "no application files" if not code else "no data access found"})
         sg = await asyncio.to_thread(build_graph, model)
         await job.emit("stage", {"stage": "graph", "nodes": sg.g.number_of_nodes(), "edges": sg.g.number_of_edges()})
         await asyncio.to_thread(rank_graph, sg)
@@ -231,7 +246,7 @@ class AppState:
             await job.emit("warning", {"message": w})
 
         # swap the workspace in only once everything above succeeded
-        self.ws.sources1, self.ws.model, self.ws.sg = list(sources), model, sg
+        self.ws.sources1, self.ws.code1, self.ws.model, self.ws.sg = list(sources), code, model, sg
         self.ws.warnings1 = list(model.warnings)
         self.ws.b2, self.ws.sources2, self.ws.radii = None, [], {}
         self.records.clear()
@@ -303,7 +318,11 @@ class AppState:
                 "synonyms": nc.get("synonym", 0), "ocols": nc.get("ocol", 0),
                 "result_set_columns": ocols.get("result_set", 0), "output_params": ocols.get("output_param", 0),
                 "call_edges": ec.get("exec_by", 0), "nodes": sg.g.number_of_nodes(),
-                "edges": sg.g.number_of_edges(), "warnings": len(model.warnings)}
+                "edges": sg.g.number_of_edges(), "warnings": len(model.warnings),
+                "code_files": len(self.ws.code1), "cs_classes": nc.get("cs_class", 0),
+                "cs_methods": nc.get("cs_method", 0), "py_modules": nc.get("py_module", 0),
+                "py_classes": nc.get("py_class", 0), "py_functions": nc.get("py_function", 0),
+                "app_edges": sum(ec.get(k, 0) for k in APP_EDGES)}
 
     def event_summaries(self) -> list[dict[str, Any]]:
         out = []
@@ -398,12 +417,31 @@ class AppState:
                     scores[other] += 1
         return [{"node_id": o, "shared": c} for o, c in sorted(scores.items(), key=lambda x: (-x[1], x[0]))[:k]]
 
+    def _app_highlights(self, br: BlastRadius, node_id: str) -> list[dict[str, Any]]:
+        """Lines of an application candidate that touch the event (§4.8): the ``app_*`` edges from the
+        affected values or the SQL nodes on its paths, plus the evidence lines of its flags."""
+        _, sg = self.require_batch1()
+        imp = br.node(node_id)
+        sources = set(br.affected) | {br.event.target} | {n for p in imp.paths for n in p.nodes if n != node_id}
+        hl: dict[int, list[dict]] = {}
+        for u, _, k, d in sg.g.in_edges(node_id, keys=True, data=True):
+            if k in APP_EDGES and u in sources:
+                text = d.get("property") or d.get("column") or d.get("api") or k
+                for line in sorted(d.get("lines") or ()):
+                    hl.setdefault(line, []).append({"text": f"{k}: {text}", "alias": None, "binds_to": [u],
+                                                    "clause": d.get("mapping") or d.get("confidence_source")})
+        for flag, lines in sorted(imp.evidence.items()):
+            for line in sorted(lines):
+                hl.setdefault(line, []).append({"text": flag, "alias": None, "binds_to": [br.event.target],
+                                                "clause": "flag"})
+        return [{"line": ln, "bindings": b} for ln, b in sorted(hl.items())]
+
     def source(self, node_id: str, event_id: str | None = None) -> dict[str, Any]:
         n = self.node(node_id)
         text = n.get("definition") or n.get("computed_expr") or n.get("expression") or ""
         start = int(n.get("start_line") or 1)
         out: dict[str, Any] = {"node_id": node_id, "source_file": n.get("source_file"), "start_line": start,
-                               "end_line": n.get("end_line"),
+                               "end_line": n.get("end_line"), "language": n.get("language") or "sql",
                                "lines": [{"n": start + i, "text": t} for i, t in enumerate(str(text).split("\n"))],
                                "highlights": []}
         if event_id is not None:
@@ -411,7 +449,12 @@ class AppState:
             ev = br.event
             out["event"] = {"id": ev.id, "statement": ev.statement, "source_file": ev.source_file,
                             "start_line": ev.start_line}
-            if node_id in br:
+            if node_id in br and n.get("kind") in APP_KINDS:
+                out["highlights"] = self._app_highlights(br, node_id)
+                rec = self.records.get((event_id, node_id))
+                if rec is not None:
+                    out["audit"] = rec.model_dump(mode="json")
+            elif node_id in br:
                 hl: dict[int, list[dict]] = {}
                 for r in br.node(node_id).resolved_refs:
                     if r.get("line") is not None:

@@ -4,20 +4,23 @@ This file guides Claude Code (claude.ai/code) when it works in this repository.
 
 ## Project
 
-Spire is a **T-SQL change-impact cascade analyzer**. It takes a baseline schema (Batch 1: `.sql` files) and a
-migration (Batch 2) and builds a dependency graph from sqlglot ASTs. For each migration event it reports:
+Spire is a **T-SQL change-impact cascade analyzer**. It takes a baseline schema (Batch 1: `.sql` files, plus
+optional C# `.cs` / Python `.py` application code) and a migration (Batch 2: `.sql` only). It builds a dependency
+graph from sqlglot ASTs (application code: tree-sitter-c-sharp and stdlib `ast`). For each migration event it
+reports:
 
 - **blockers**: objects that make the migration statement itself fail
 - a **blast radius**: impacted objects by hop, labelled with how the impact arrives:
   - `schema` (column reads, directly or through views, functions, CTEs and aliases)
   - `data` (values flowing through temp/staging tables)
   - `call` (a callee proc breaks)
+  - `app` (C#/Python code maps, queries or calls an affected SQL object; PLAN.md §10)
 
 A local LLM (Ollama `qwen3:8b`) audits each candidate. Qdrant provides hybrid search. A FastAPI backend serves a
 vanilla JS UI.
 
 - **[PLAN.md](PLAN.md)** is the design spec: parsing rules §3, contracts and graph schema §4, cascade and blocker
-  rules §5, fixtures and expected outcomes §8, Ollama configuration §9. Read the relevant section before changing
+  rules §5, fixtures and expected outcomes §8, Ollama configuration §9, application code §10. Read the relevant section before changing
   behaviour.
 - `archive/prototype/` is the original Co-HITS document search prototype. It is frozen and nothing imports it,
   except one regression test that loads `co_hits.py` by path.
@@ -27,12 +30,13 @@ vanilla JS UI.
 Windows with Git Bash or PowerShell; the virtualenv is `.venv`. Run tools through the venv's Python:
 
 ```sh
-.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~640 tests, no services)
+.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~730 tests, no services)
 .venv/Scripts/python -m pytest -q tests/test_cascade_engine.py -k "b2_06"   # a subset
 .venv/Scripts/python -m pytest -m integration    # needs Qdrant on :6333
 .venv/Scripts/python -m pytest -m live           # needs Ollama + qwen3:8b + nomic-embed-text
 .venv/Scripts/python -m pytest -m e2e            # Playwright; needs the e2e extra + chromium headless shell
 .venv/Scripts/python -m spire analyze tests/fixtures/batch1 -m tests/fixtures/batch2/06_status_to_int.sql
+.venv/Scripts/python -m spire analyze tests/fixtures/batch1 tests/fixtures/app -m tests/fixtures/batch2/06_status_to_int.sql
 .venv/Scripts/python -m scripts.setup_env [--pull-models] [--warmup] [--json]   # preflight, exit 0/1/2
 SPIRE_FAKE_SERVICES=1 .venv/Scripts/python -m uvicorn spire.api.app:app       # UI over fakes
 ```
@@ -57,12 +61,19 @@ The pipeline, in the order the API's Batch 1 job runs it:
      derivations.
    - `batch1_loader.load_batch1` orchestrates all of this. `batch2_extractor` turns the migration into
      `MutationEvent`s against a rolling catalog.
+   - **`code/`** (stage `scan_code`, after lineage): `sources` (discovery, excludes, module ids),
+     `csharp_scanner` (tree-sitter, pinned; `TestTreeSitterContract`), `python_scanner` (`ast`),
+     `embedded_sql` (placeholders → `@__pN`, line mapping, then `Analyzer.analyze_sql`), `linker` (catalog
+     lookups) and `app_loader` → `Batch1Model.app`. Scanners never create SQL nodes.
 2. **`graph/`: the graph and the cascade.**
    - `builder` produces a `SpireGraph` (a `networkx.MultiDiGraph`). The edge key is the edge kind, and **edges
      point provider → consumer**.
    - `ranking` computes HITS on the dependency view, and holds the Co-HITS port.
    - `blockers` runs before the BFS in `cascade`, which yields a `BlastRadius` (hops, paths, severity,
      flags, resolved refs).
+   - App kinds (`cs_class`, `cs_method`, `py_module`, `py_class`, `py_function`) sit in the program partition;
+     `app_*` edges point SQL → app, and `app_contains` is structural only. `_AppPass` runs after the SQL BFS:
+     app nodes are leaves with `path_kind="app"` and an `upstream_kind`.
 3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search), the Ollama embedder, and in-memory
    fakes.
 4. **`llm/`**: everything that talks to Ollama.
@@ -81,7 +92,9 @@ The pipeline, in the order the API's Batch 1 job runs it:
    - `routes_*` hold the routes.
    - The lifespan runs the preflight and the health poller in the background, so startup never waits on Ollama.
 6. **`static/`**: `index.html`, `styles.css`, `app.js`. These are plain files: no build step, no external URLs,
-   and DOM built with `h()`, never `innerHTML` (a test enforces this).
+   and DOM built with `h()`, never `innerHTML` (a test enforces this). Syntax highlighting is the built-in
+   `tokenizeLines` (SQL / C# / Python), not a library. Every id `app.js` uses must exist in `index.html`, and
+   new landmarks go in `LANDMARKS` in `test_api_ui.py`.
 
 `config.py` holds the Pydantic settings. Precedence is kwargs > env > `.env` > `config/ollama.yaml` > defaults,
 and `describe()` reports where each value came from.
@@ -92,10 +105,13 @@ and `describe()` reports where each value came from.
   `table:`, `column:`, `proc:`, `ocol:dbo.p.rs1.col` and `temp:##x`. Resolution never creates nodes: anything
   outside the pass-1 catalog goes to `unresolved_refs`. `test_no_phantom_nodes` guards this.
 - **Call impact flows callee → caller only.** `exec_by` edges point from callee to caller.
+- **Application code never changes SQL results.** SQL-node hops, severities, blockers and paths are identical
+  with and without app files (asserted in `test_app_code_scanner.py` and `TestAppApi`). App ids keep source case
+  (`cs_method:SpireSales.Data.OrderRepository.CountShipped`, `py_function:order_service.mark_shipped`).
 - **sqlglot is pinned** (`sqlglot==30.37.0`), and `TestSqlglotContract` locks the AST shapes the parser relies
   on. Upgrading it means re-running that group and fixing what moved.
 - **Expected results are hand-authored.** `tests/fixtures/expected/b2_*.json` and `batch1_catalog.json` come from
-  the PLAN.md §8 tables. Do not regenerate them to make a test pass. Only `hits_scores.json` is generated, with
+  the PLAN.md §8 tables (`app_b2_*.json` from §10.6). Do not regenerate them to make a test pass. Only `hits_scores.json` is generated, with
   `pytest --update-golden`; review its diff.
 - **Ollama request bodies come only from `llm/payloads.py`.** `think`, `keep_alive` and `format` are top-level
   `/api/chat` fields, not `options`. Changing a prompt or the verdict schema means bumping `PROMPT_VERSION`,

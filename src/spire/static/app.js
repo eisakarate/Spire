@@ -40,7 +40,11 @@
     hard: "hard", soft: "soft", pending_ollama: "Pending Ollama", queued: "Queued", running: "Auditing…",
     failed: "Failed", unparsed: "Unparsed", skipped: "Skipped",
   };
-  const PATH_ICON = { schema: "◆", data: "⇢", call: "↑" };
+  const PATH_ICON = { schema: "◆", data: "⇢", call: "↑", app: "‹›" };
+  const LANG_BADGE = { csharp: "C#", python: "Py" };
+  const LANG_NAME = { sql: "T-SQL", csharp: "C#", python: "Python" };
+  const langBadge = (lang) => (LANG_BADGE[lang]
+    ? h("span", { class: "badge lang-badge", "data-lang": lang, title: LANG_NAME[lang] }, LANG_BADGE[lang]) : null);
   const FLAG_KEYS = ["has_select_star", "has_dynamic_sql", "uses_temp_tables", "uses_table_vars", "has_insert_exec",
     "has_positional_insert", "uses_synonyms", "has_try_catch", "is_schemabound", "schemabound"];
 
@@ -224,12 +228,18 @@
     ["files", "files"], ["tables", "tables"], ["columns", "columns"], ["views", "views"], ["procs", "procs"],
     ["funcs", "functions"], ["triggers", "triggers"], ["constraints", "constraints"], ["synonyms", "synonyms"],
     ["result_set_columns", "result-set columns"], ["output_params", "output params"],
-    ["call_edges", "call edges"], ["warnings", "warnings"],
+    ["call_edges", "call edges"], ["code_files", "code files"], ["cs_classes", "C# classes"],
+    ["cs_methods", "C# methods"], ["py_modules", "Py modules"], ["py_classes", "Py classes"],
+    ["py_functions", "Py functions"], ["app_edges", "app edges"], ["warnings", "warnings"],
   ];
+  // application-code chips only show when the upload had application code
+  const APP_CHIPS = new Set(["code_files", "cs_classes", "cs_methods", "py_modules", "py_classes", "py_functions",
+    "app_edges"]);
 
   function renderChips(counts) {
     const box = $("#count-chips");
-    box.replaceChildren(...CHIP_LABELS.filter(([k]) => counts[k] != null).map(([k, label]) =>
+    box.replaceChildren(...CHIP_LABELS.filter(([k]) => counts[k] != null && !(APP_CHIPS.has(k) && !counts[k]))
+      .map(([k, label]) =>
       h("span", { class: "chip", "data-key": k }, h("b", {}, counts[k]), ` ${label}`)));
   }
 
@@ -243,10 +253,21 @@
       }
       input.click();
     };
-    zone.addEventListener("click", (e) => { if (e.target !== input) open(); });
+    zone.addEventListener("click", (e) => { if (!e.target.closest("input, button")) open(); });
     zone.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+      if (e.target === zone && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); open(); }
     });
+    const folder = $(`#folder-batch${batch}`);
+    if (folder) {
+      $(`#pick-folder-batch${batch}`).addEventListener("click", (e) => { e.stopPropagation(); folder.click(); });
+      folder.addEventListener("change", () => {
+        // a folder brings everything: keep what Batch 1 accepts (the server still applies code.exclude_globs)
+        const files = [...folder.files].filter((f) => /\.(sql|cs|py)$/i.test(f.name));
+        folder.value = "";
+        if (!files.length) { toast("The folder has no .sql, .cs or .py files.", "error"); return; }
+        uploadBatch(batch, files);
+      });
+    }
     input.addEventListener("change", () => {
       const files = [...input.files];
       input.value = "";
@@ -265,7 +286,9 @@
   function stageText(d) {
     const st = d.status && !["done"].includes(d.status) ? ` · ${d.status}` : "";
     const extra = d.stage === "index" && d.indexed != null ? ` (${d.indexed}/${d.objects})`
-      : d.stage === "events" && d.events != null ? ` (${d.events})` : "";
+      : d.stage === "events" && d.events != null ? ` (${d.events})`
+        : d.stage === "scan_code" && d.objects != null ? ` (${d.files} files, ${d.objects} objects, ${d.refs} refs)`
+          : "";
     return `${d.stage}${st}${extra}`;
   }
 
@@ -274,7 +297,8 @@
     const list = $(`#stages-batch${batch}`);
     list.replaceChildren();
     const fd = new FormData();
-    for (const f of files) fd.append("files", f, f.name);
+    // a folder upload keeps relative paths: they become the app nodes' file_path and Python package names
+    for (const f of files) fd.append("files", f, f.webkitRelativePath || f.name);
     let res;
     try {
       res = await api(`/api/batches/${batch}`, { method: "POST", body: fd });
@@ -361,7 +385,9 @@
     const params = new URLSearchParams({ q: $("#search-q").value.trim(), mode: $("#search-mode").value, limit: 25 });
     const types = checked("#search-types");
     const flags = checked("#search-flags");
+    const languages = checked("#search-languages");
     if (types) params.set("types", types);
+    if (languages) params.set("languages", languages);
     if (flags) params.set("flags", flags);
     const notice = $("#search-notice");
     let res;
@@ -388,6 +414,7 @@
       h("div", { class: "name" }, p.object_name || hit.object_name || short(hit.node_id)),
       h("div", { class: "meta" },
         h("span", { class: "kind" }, p.object_type || hit.object_type || kindOf(hit.node_id)),
+        langBadge(p.language),
         hit.score != null ? h("span", {}, `score ${fmt(hit.score, 3)}`) : null,
         h("span", {}, hit.match),
         hit.target ? h("span", {}, `→ ${short(hit.target)}`) : null,
@@ -396,15 +423,74 @@
     if (!res.hits.length) ol.append(h("li", { class: "placeholder" }, "No matches."));
   }
 
-  function renderCode(container, lines, { highlights = [], affected = [] } = {}) {
+  // ------------------------------------------------------------------ syntax highlighting
+  // A small tokenizer per language (keywords, strings, comments, numbers, variables / attributes), no library.
+  // Groups: 1 comment, 2 string, 3 variable (SQL) or attribute / decorator, 4 number, 5 word.
+  const words = (s) => new Set(s.split(/\s+/).filter(Boolean));
+  const SYNTAX = {
+    sql: {
+      rx: /(--[^\n]*|\/\*[\s\S]*?\*\/)|(N?'(?:[^']|'')*')|(@@?[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?\b)|(\[[^\]\n]*\]|\b[A-Za-z_]\w*\b)/g,
+      kw: words(`add all alter and as asc begin between by case cast catch check close column commit constraint
+        create cross cursor declare default delete desc distinct drop else end exec execute exists fetch for foreign
+        from full function go group having if in index inner insert into is join key left like merge not null of on
+        open or order outer output over partition primary print proc procedure raiserror references return returns
+        right rollback schemabinding select set table then throw top tran transaction trigger truncate try union
+        unique update use values view when where while with`),
+      ci: true,
+    },
+    csharp: {
+      rx: /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("{3}[\s\S]*?"{3}|\$?@\$?"(?:[^"]|"")*"|\$?"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)')|((?<=\[)[A-Z]\w*(?=[(\]]))|(\b\d+(?:\.\d+)?[mMdDfFlLuU]?\b)|(\b[A-Za-z_]\w*\b)/g,
+      kw: words(`abstract as async await base bool break byte case catch char checked class const continue decimal
+        default delegate do double else enum event explicit extern false finally fixed float for foreach get goto if
+        implicit in init int interface internal is lock long namespace new null object operator out override params
+        private protected public readonly record ref return sbyte sealed set short sizeof static string struct
+        switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile when
+        where while yield`),
+    },
+    python: {
+      rx: /(#[^\n]*)|([rRbBfFuU]{0,2}(?:"{3}[\s\S]*?"{3}|'{3}[\s\S]*?'{3}|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'))|(@[A-Za-z_][\w.]*)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_]\w*\b)/g,
+      kw: words(`False None True and as assert async await break class continue def del elif else except finally
+        for from global if import in is lambda nonlocal not or pass raise return try while with yield self`),
+    },
+  };
+
+  /** Tokens per line: [[{cls, text}, …], …]. The whole text is tokenized, so block comments and multi-line
+   *  strings (verbatim C#, triple-quoted Python) keep their colour across lines. */
+  function tokenizeLines(text, language) {
+    const syn = SYNTAX[language] || SYNTAX.sql;
+    const out = [[]];
+    const push = (cls, chunk) => chunk.split("\n").forEach((part, i) => {
+      if (i) out.push([]);
+      if (part) out[out.length - 1].push({ cls, text: part });
+    });
+    const rx = new RegExp(syn.rx.source, "g");
+    let last = 0;
+    for (let m; (m = rx.exec(text));) {
+      if (!m[0]) { rx.lastIndex++; continue; }
+      push(null, text.slice(last, m.index));
+      const cls = m[1] !== undefined ? "tok-com" : m[2] !== undefined ? "tok-str"
+        : m[3] !== undefined ? (language === "python" || language === "csharp" ? "tok-attr" : "tok-var")
+          : m[4] !== undefined ? "tok-num"
+            : syn.kw.has(syn.ci ? m[5].toLowerCase() : m[5]) ? "tok-kw" : null;
+      push(cls, m[0]);
+      last = rx.lastIndex;
+    }
+    push(null, text.slice(last));
+    return out;
+  }
+
+  function renderCode(container, lines, { highlights = [], affected = [], language = "sql" } = {}) {
     const hl = new Map(highlights.map((x) => [x.line, x.bindings]));
     const aff = new Set(affected);
-    container.replaceChildren(...lines.map((ln) => {
+    const toks = tokenizeLines(lines.map((ln) => ln.text).join("\n"), language);
+    container.dataset.lang = language;
+    container.replaceChildren(...lines.map((ln, i) => {
       const b = hl.get(ln.n);
       const cls = ["code-line", b ? "hl-ref" : "", aff.has(ln.n) ? "hl-affected" : ""].filter(Boolean).join(" ");
       const title = b ? b.map((x) => `${x.text} → ${x.binds_to.map(short).join(", ")}`
         + (x.clause ? ` (${x.clause})` : "")).join("\n") : null;
-      return h("div", { class: cls, "data-line": ln.n, title }, h("span", { class: "ln" }, ln.n), ln.text);
+      return h("div", { class: cls, "data-line": ln.n, title }, h("span", { class: "ln" }, ln.n),
+        (toks[i] || []).map((t) => (t.cls ? h("span", { class: t.cls }, t.text) : t.text)));
     }));
   }
 
@@ -437,9 +523,16 @@
     $(".card-head", card).append(...kids(
       h("span", { class: "kind" }, n.kind + (n.func_type ? ` · ${n.func_type}` : "")),
       h("h3", {}, n.name || short(nodeId)),
+      langBadge(n.language),
       [...new Set(flags)].map((f) => h("span", { class: "flag" }, f))));
     const facts = [
-      ["Source", n.source_file ? `${n.source_file}:${n.start_line}–${n.end_line}` : null],
+      ["Language", n.language && n.language !== "sql" ? LANG_NAME[n.language] || n.language : null],
+      ["Frameworks", (n.framework_tags || []).join(", ") || null],
+      ["Role", n.class_role || null],
+      ["Parent", n.parent ? short(n.parent) : null],
+      ["File", n.file_path ? `${n.file_path}${n.start_line ? `:${n.start_line}–${n.end_line}` : ""}` : null],
+      ["Signature", n.signature || null],
+      ["Source", n.source_file && !n.file_path ? `${n.source_file}:${n.start_line}–${n.end_line}` : null],
       ["Authority / hub", `${fmt(n.hits_authority, 3)} / ${fmt(n.hits_hub, 3)}`],
       ["Type", n.data_type ? `${n.data_type}${n.nullable === false ? " NOT NULL" : ""}` : null],
       ["Target", n.target || null],
@@ -629,6 +722,7 @@
       kinds.map((k) => h("span", { class: `pk pk-${k}`, title: `${k} path`, "aria-label": `${k} path` },
         PATH_ICON[k] || "•")),
       h("span", { class: "name" }, short(n.node_id)),
+      langBadge(n.language),
       h("span", { class: "kind" }, n.kind)),
     h("div", { class: "badges" },
       h("span", { class: "badge audit-badge", "data-sev": "none", hidden: true }),
@@ -747,7 +841,9 @@
     drawer.hidden = false;
     $("#inspector-title").textContent = short(nodeId);
     $("#inspector-sub").textContent = n
-      ? `${n.kind} · hop ${n.hop} · ${n.path_kind} path · impact ${fmt(n.impact)} · ${n.source_file || ""}`
+      ? `${n.kind} · hop ${n.hop} · ${n.path_kind} path`
+        + (n.upstream_kind ? ` (via ${n.upstream_kind})` : "")
+        + ` · impact ${fmt(n.impact)} · ${n.file_path || n.source_file || ""}`
       : "";
     const hb = $("#heuristic-badge");
     hb.dataset.sev = n ? n.severity : "none";
@@ -761,7 +857,8 @@
     $("#stmt-pane").textContent = src.event ? src.event.statement : "";
     state.sourceDoc = src;
     const affected = src.audit && src.audit.verdict ? src.audit.verdict.affected_lines : [];
-    renderCode($("#source-pane"), src.lines, { highlights: src.highlights, affected });
+    renderCode($("#source-pane"), src.lines,
+      { highlights: src.highlights, affected, language: src.language || "sql" });
     $("#inspector-close").focus({ preventScroll: true });
     if (src.audit) {
       renderAudit(src.audit);
@@ -786,6 +883,8 @@
     $("#slice-notice").hidden = true;
     $("#fix-box").hidden = true;
     $("#fix").textContent = "";
+    $("#app-fix-box").hidden = true;
+    $("#app-fix").textContent = "";
     $("#stmt-pane").textContent = "";
     $("#source-pane").replaceChildren();
   }
@@ -824,6 +923,18 @@
     if (fix && (rec.flags || []).includes("fix_unparsed")) {
       $(".fix-head").append(h("span", { class: "fix-caution" }, "⚠ did not parse as T-SQL; review before use"));
     }
+    const appFix = v && v.suggested_app_fix;
+    const card = state.cards.get(rec.node_id);
+    const lang = (state.sourceDoc && state.sourceDoc.node_id === rec.node_id && state.sourceDoc.language)
+      || (card && card.node.language) || "";
+    const langName = lang && lang !== "sql" ? LANG_NAME[lang] || lang : "application code";
+    $("#app-fix-box").hidden = !appFix;
+    $("#app-fix").textContent = appFix || "";
+    $("#app-fix-box").dataset.lang = lang;
+    $("#app-fix-title").textContent = `Suggested fix · ${langName}`;
+    const appCaution = $("#app-fix-caution");
+    appCaution.hidden = !(appFix && (rec.flags || []).includes("app_fix_unparsed"));
+    appCaution.textContent = appCaution.hidden ? "" : `⚠ did not parse as ${langName}; review before use`;
     if (v && state.sourceDoc && state.sourceDoc.node_id === rec.node_id) {
       const aff = new Set(v.affected_lines);
       for (const line of $$("#source-pane .code-line")) {
@@ -842,6 +953,7 @@
     const b = $("#audit-badge");
     reason.textContent = "";
     $("#fix-box").hidden = true;
+    $("#app-fix-box").hidden = true;
     b.dataset.sev = "running";
     b.textContent = "Auditing…";
     const live = () => state.inspected === nodeId && state.eventId === eventId;
@@ -884,8 +996,8 @@
     });
   }
 
-  async function copyFix() {
-    const text = $("#fix").textContent;
+  async function copyFix(pre = "#fix", button = "#copy-fix") {
+    const text = $(pre).textContent;
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -897,8 +1009,8 @@
       document.execCommand("copy");
       ta.remove();
     }
-    $("#copy-fix").textContent = "Copied";
-    setTimeout(() => { $("#copy-fix").textContent = "Copy"; }, 1500);
+    $(button).textContent = "Copied";
+    setTimeout(() => { $(button).textContent = "Copy"; }, 1500);
     toast("Suggested fix copied.");
   }
 
@@ -908,7 +1020,7 @@
     setupDropzone(1);
     setupDropzone(2);
     $("#search-form").addEventListener("submit", (e) => { e.preventDefault(); runSearch(); });
-    for (const cb of $$("#search-types input, #search-flags input")) cb.addEventListener("change", runSearch);
+    for (const cb of $$("#search-types input, #search-languages input, #search-flags input")) cb.addEventListener("change", runSearch);
     $("#radius-params").addEventListener("submit", (e) => e.preventDefault());
     for (const id of ["#param-hops", "#param-decay", "#param-data"]) {
       $(id).addEventListener("change", () => loadRadius());
@@ -919,7 +1031,8 @@
     $("#inspector-close").addEventListener("click", closeInspector);
     $("#run-audit").addEventListener("click", () => runAudit(false));
     $("#refresh-audit").addEventListener("click", () => runAudit(true));
-    $("#copy-fix").addEventListener("click", copyFix);
+    $("#copy-fix").addEventListener("click", () => copyFix("#fix", "#copy-fix"));
+    $("#copy-app-fix").addEventListener("click", () => copyFix("#app-fix", "#copy-app-fix"));
     document.addEventListener("keydown", (e) => {
       const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
       if (e.key === "Escape" && !$("#inspector").hidden) { closeInspector(); return; }

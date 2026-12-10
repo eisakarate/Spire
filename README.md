@@ -3,7 +3,8 @@
 Spire tells you what a SQL Server migration will break before you run it. You give it two things:
 
 1. **Batch 1**, the baseline schema: the `.sql` files that create the tables, views, functions, procedures,
-   triggers and synonyms of the current database.
+   triggers and synonyms of the current database. Optionally, it can also include the **C# (`.cs`) and Python
+   (`.py`) application code** that talks to that database.
 2. **Batch 2**, the migration script: `ALTER TABLE … DROP / ALTER COLUMN`, `sp_rename`, `ALTER PROCEDURE`, and
    so on.
 
@@ -18,6 +19,9 @@ For every change in the migration, Spire reports:
   - **schema**: the object reads the column, directly or through views, functions, CTEs, aliases or synonyms
   - **data**: values flow through temp or staging tables into persisted columns that the object reads
   - **call**: a procedure it calls breaks
+  - **app**: C# or Python code that maps, queries or calls the changed object breaks. This covers EF Core
+    entities and LINQ, Dapper, ADO.NET, SQLAlchemy, Django and SQLModel models, DB-API cursors and SQL embedded
+    in strings.
 - **A second opinion from a local LLM** (`qwen3:8b` via Ollama). For each object in the blast radius the model
   answers `HARD_BREAK`, `SOFT_IMPACT` or `FALSE_POSITIVE`, with the affected lines and a suggested fix. No SQL
   leaves your machine.
@@ -36,13 +40,20 @@ semantic search are deferred until they return.
    - `#temp` tables, table variables and output parameters
    - `INSERT … EXEC`
    - dynamic SQL, as far as it can be resolved
+
+   Application code is scanned next. C# is parsed with tree-sitter and Python with the standard `ast` module.
+   Spire links what the code touches to the same catalog:
+   - ORM mappings (`[Table]`/`[Column]`, the fluent API, conventions, `__tablename__`, `db_column`)
+   - stored-procedure calls with their parameter bindings
+   - SQL embedded in string literals, which goes through the same T-SQL resolver
 2. **Graph.** The result is a bipartite dependency graph between *entities* (tables, columns, result-set columns)
    and *programs* (views, procedures, functions, triggers), plus typed call edges between procedures. **HITS**
    scores how central each object is:
    - *authority*: how much is built on it
    - *hub*: how much it depends on
 3. **Cascade.** For each migration event, a breadth-first walk from the changed object follows schema, data and
-   call edges. Each hop decays the impact score. Before the walk, a blocker pass checks the rules SQL Server
+   call edges, then the application code that depends on each affected SQL object. Adding application code
+   never changes the SQL results. Each hop decays the impact score. Before the walk, a blocker pass checks the rules SQL Server
    enforces at deploy time.
 4. **Audit.** Spire sends each candidate to Ollama with a small prompt:
    - the migration statement
@@ -126,6 +137,23 @@ Options:
 
 The CLI does not call the LLM.
 
+Add application code by passing its files or folders with Batch 1. Folders are searched recursively, and
+`bin/`, `obj/`, virtualenvs and EF/Django `Migrations/` folders are skipped:
+
+```sh
+python -m spire analyze tests/fixtures/batch1 tests/fixtures/app -m tests/fixtures/batch2/06_status_to_int.sql
+```
+
+```text
+   Hop 1:
+     ...
+     HARD          0.880  C# SpireSales.Data.Order                   (app via schema)  clr_type_mismatch, nullable_mismatch
+     SOFT          0.842  Py order_service.Order                     (app via schema)  orm_type_mismatch
+     HARD          0.529  C# SpireSales.Data.OrderRepository.CountShipped (app via schema)  literal_type_conflict
+   Hop 2:
+     SOFT +review  0.153  Py order_service.orders_by_status          (app via schema)  result_set_type_change
+```
+
 ### Run the web app
 
 ```sh
@@ -140,14 +168,23 @@ Open <http://localhost:8000>. The UI has three views:
 - **Ingest.** Drop the Batch 1 files (try `tests/fixtures/batch1/*.sql`), then the migration (try
   `tests/fixtures/batch2/00_full_migration.sql`). Each stage shows its progress, followed by counts and the most
   central objects.
-- **Explore.** Search in hybrid, exact, lexical or semantic mode, and filter by object type and flags (dynamic
-  SQL, `SELECT *`, schemabound, `INSERT…EXEC` and others). Selecting an object shows its details, call tree,
-  related objects and definition.
+  - Batch 1 also takes `.cs` and `.py` files.
+  - **Choose a folder…** uploads a whole source tree, keeping relative paths, so Python packages and file names
+    survive.
+  - Files that match the exclude globs, or that are too large, are listed as skipped.
+- **Explore.** Search in hybrid, exact, lexical or semantic mode, and filter by object type (including C#
+  classes and methods and Python modules, classes and functions), language (SQL / C# / Python) and flags
+  (dynamic SQL, `SELECT *`, schemabound, `INSERT…EXEC` and others). Selecting an object shows its details, call
+  tree, related objects and definition. For application code, the details include its language, frameworks,
+  parent class or module, and file.
 - **Cascade.** Pick a migration event to see its blockers and the Hop 1 / 2 / 3+ cards. Click a card to open
   the inspector:
-  - the migration statement next to the object's definition
+  - the migration statement next to the object's definition, syntax-highlighted for T-SQL, C# or Python
   - lines that reference the changed column, highlighted, with the alias each one resolves through
-  - the audit streaming in, with a confidence meter and a copyable fix
+  - the audit streaming in, with a confidence meter and a copyable fix (a T-SQL fix, an application-code fix,
+    or both)
+
+  Application cards carry a `C#` or `Py` badge and the ‹› path icon.
 
   **Audit all** queues every card, nearest and most central first.
 
@@ -178,6 +215,9 @@ Settings are read from these sources, highest priority first:
 | Qdrant URL / collection | `QDRANT_URL` / `QDRANT_COLLECTION` | `http://localhost:6333` / `spire_objects` |
 | Workspace name | `SPIRE_WORKSPACE` | `default` |
 | Fake services (demo, tests) | `SPIRE_FAKE_SERVICES` | off |
+| Application languages | `SPIRE_CODE_LANGUAGES` | `csharp,python` |
+| Extra exclude globs (appended to the defaults) | `SPIRE_CODE_EXCLUDE` | none |
+| Largest application file scanned | `SPIRE_CODE_MAX_FILE_BYTES` | 2 MiB |
 
 Any other field can be set in nested form, for example `OLLAMA__QUEUE__HEALTH_POLL_S=30`.
 
@@ -195,7 +235,7 @@ but drops the collection.
 
 | Command | Runs | Needs |
 | --- | --- | --- |
-| `pytest` | parser, lineage, graph, cascade, prompts, LLM client failure handling, API and static UI | nothing |
+| `pytest` | parser, lineage, application-code scanners, graph, cascade, prompts, LLM client failure handling, API and static UI | nothing |
 | `pytest -m integration` | Qdrant semantic search | Qdrant on :6333 |
 | `pytest -m live` | real `qwen3:8b` audits of the golden cases | Ollama with both models |
 | `pytest -m e2e` | the UI in headless Chromium | `pip install -e ".[e2e]"` and `python -m playwright install --only-shell chromium` |
@@ -207,6 +247,7 @@ Tests whose service is unreachable are skipped. The expected results in
 
 ```text
 src/spire/
+  code/     C# (tree-sitter) and Python (ast) scanners, embedded-SQL normalization, catalog linker, app loader
   sql/      batching (GO splitting), identifiers, catalog, symbol table and rewrites, lineage,
             functions, procedures, temp tables / variables, dynamic SQL, Batch 1 loader, Batch 2 extractor
   graph/    graph model and builder, HITS / Co-HITS ranking, projection, blockers, cascade
@@ -217,15 +258,19 @@ src/spire/
   config.py settings      __main__.py  CLI
 scripts/setup_env.py      preflight, model pulls, warm-up
 config/ollama.yaml        default settings
-tests/                    test suites and T-SQL fixtures
+tests/                    test suites, T-SQL fixtures and C# / Python app fixtures (tests/fixtures/app/)
 archive/prototype/        the original Co-HITS document search prototype
 PLAN.md                   design spec and milestone tracker
 ```
 
 ## Limitations
 
-- Spire reads T-SQL only (SQL Server dialect). It analyses the scripts you give it; it does not connect to a
-  database.
+- Spire reads T-SQL (SQL Server dialect), C# and Python. It analyses the files you give it; it does not connect
+  to a database.
+- Application code is read syntactically, with no Roslyn semantic model and no type checker:
+  - method-to-method calls inside the application are not followed;
+  - values the application writes are not traced into SQL readers;
+  - SQL built at run time, beyond local string constants, is marked *needs review* or missed.
 - Dynamic SQL is resolved only as far as its string can be assembled statically. Objects that build SQL at run
   time are marked *needs review* and audited first.
 - CLR objects, linked servers and cross-database references are recorded as unresolved, not followed.

@@ -38,8 +38,11 @@
         <div id="drop-batch1" class="dropzone" data-batch="1" tabindex="0" role="button"
              aria-describedby="drop-batch1-help">
           <h3>Batch 1 · baseline schema</h3>
-          <p id="drop-batch1-help">Drop the <code>.sql</code> files of the current database here, or press Enter to browse.</p>
-          <input type="file" id="file-batch1" accept=".sql" multiple hidden>
+          <p id="drop-batch1-help">Drop the <code>.sql</code> files of the current database here, plus optional C#
+            (<code>.cs</code>) and Python (<code>.py</code>) application code, or press Enter to browse.</p>
+          <input type="file" id="file-batch1" accept=".sql,.cs,.py" multiple hidden>
+          <input type="file" id="folder-batch1" webkitdirectory multiple hidden>
+          <button type="button" id="pick-folder-batch1" class="btn folder-pick">Choose a folder…</button>
           <ol id="stages-batch1" class="stages" aria-live="polite"></ol>
         </div>
         <div id="drop-batch2" class="dropzone" data-batch="2" tabindex="0" role="button"
@@ -81,6 +84,17 @@
             <label><input type="checkbox" value="FUNC"> Function</label>
             <label><input type="checkbox" value="TRIGGER"> Trigger</label>
             <label><input type="checkbox" value="SYNONYM"> Synonym</label>
+            <label><input type="checkbox" value="CS_CLASS"> C# class</label>
+            <label><input type="checkbox" value="CS_METHOD"> C# method</label>
+            <label><input type="checkbox" value="PY_MODULE"> Py module</label>
+            <label><input type="checkbox" value="PY_CLASS"> Py class</label>
+            <label><input type="checkbox" value="PY_FUNC"> Py function</label>
+          </fieldset>
+          <fieldset id="search-languages">
+            <legend>Languages</legend>
+            <label><input type="checkbox" value="sql"> SQL</label>
+            <label><input type="checkbox" value="csharp"> C#</label>
+            <label><input type="checkbox" value="python"> Python</label>
           </fieldset>
           <fieldset id="search-flags">
             <legend>Flags</legend>
@@ -136,6 +150,7 @@
               <span class="pk pk-schema">◆</span> schema
               <span class="pk pk-data">⇢</span> data
               <span class="pk pk-call">↑</span> call
+              <span class="pk pk-app">‹›</span> app
             </span>
             <button type="button" id="audit-all" class="btn btn-accent" disabled>Audit all</button>
             <span id="audit-progress" class="muted" aria-live="polite"></span>
@@ -183,9 +198,15 @@
           <p id="reason" class="reason" aria-live="polite"></p>
           <p id="slice-notice" class="notice" hidden></p>
           <div id="fix-box" hidden>
-            <div class="fix-head"><h4>Suggested fix</h4>
+            <div class="fix-head"><h4>Suggested fix · T-SQL</h4>
               <button type="button" id="copy-fix" class="btn">Copy</button></div>
             <pre id="fix" class="code-block"></pre>
+          </div>
+          <div id="app-fix-box" hidden>
+            <div class="fix-head"><h4 id="app-fix-title">Suggested fix · application code</h4>
+              <button type="button" id="copy-app-fix" class="btn">Copy</button></div>
+            <p id="app-fix-caution" class="notice" hidden></p>
+            <pre id="app-fix" class="code-block"></pre>
           </div>
         </section>
         <div class="side-by-side">

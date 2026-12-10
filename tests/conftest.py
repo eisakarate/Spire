@@ -110,8 +110,12 @@ def sse_events(client, url: str, method: str = "GET", **kw) -> list[tuple[str, d
 
 
 def upload(client, batch: int, paths, *, expect: int = 202) -> list[tuple[str, dict]]:
-    """POST files to ``/api/batches/{batch}`` and return the job's SSE events (or the error response)."""
-    files = [("files", (p.name, p.read_bytes(), "application/sql")) for p in paths]
+    """POST files to ``/api/batches/{batch}`` and return the job's SSE events (or the error response).
+
+    ``paths`` holds paths (sent under their base name) or ``(upload name, path)`` pairs, e.g. the relative name
+    ``app/csharp/OrderRepository.cs`` a folder upload sends."""
+    pairs = [x if isinstance(x, tuple) else (x.name, x) for x in paths]
+    files = [("files", (name, p.read_bytes(), "application/octet-stream")) for name, p in pairs]
     r = client.post(f"/api/batches/{batch}", files=files)
     assert r.status_code == expect, r.text
     if expect != 202:

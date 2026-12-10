@@ -27,6 +27,17 @@
   --pk-schema: #6a4fc9;
   --pk-data: #0f8a8a;
   --pk-call: #c25d00;
+  --pk-app: #b0306a;
+  --tok-kw: #1d4ed8;
+  --tok-str: #a1260d;
+  --tok-com: #6b7280;
+  --tok-num: #0f766e;
+  --tok-var: #9a3412;
+  --tok-attr: #7c3aed;
+  --lang-cs: #68217a;
+  --lang-cs-bg: #f1e6f6;
+  --lang-py: #2b5b84;
+  --lang-py-bg: #e3edf6;
   --shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 1px 3px rgb(16 24 40 / 10%);
   --radius: 8px;
   --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
@@ -60,6 +71,17 @@
     --pk-schema: #a993ff;
     --pk-data: #4fd1d1;
     --pk-call: #ffa24d;
+    --pk-app: #ff7ab6;
+    --tok-kw: #7aa7f5;
+    --tok-str: #f0a17a;
+    --tok-com: #8b95a5;
+    --tok-num: #5fd4c4;
+    --tok-var: #f5b971;
+    --tok-attr: #c4a5ff;
+    --lang-cs: #d8a5ec;
+    --lang-cs-bg: #3a2443;
+    --lang-py: #9cc3e6;
+    --lang-py-bg: #1e3346;
     --shadow: 0 1px 2px rgb(0 0 0 / 40%);
   }
 }
@@ -90,6 +112,17 @@
   --pk-schema: #a993ff;
   --pk-data: #4fd1d1;
   --pk-call: #ffa24d;
+  --pk-app: #ff7ab6;
+  --tok-kw: #7aa7f5;
+  --tok-str: #f0a17a;
+  --tok-com: #8b95a5;
+  --tok-num: #5fd4c4;
+  --tok-var: #f5b971;
+  --tok-attr: #c4a5ff;
+  --lang-cs: #d8a5ec;
+  --lang-cs-bg: #3a2443;
+  --lang-py: #9cc3e6;
+  --lang-py-bg: #1e3346;
   --shadow: 0 1px 2px rgb(0 0 0 / 40%);
 }
 
@@ -310,6 +343,18 @@ fieldset label { margin-right: 10px; font-size: 13px; white-space: nowrap; }
 .pk-schema { color: var(--pk-schema); }
 .pk-data { color: var(--pk-data); }
 .pk-call { color: var(--pk-call); }
+.pk-app { color: var(--pk-app); }
+.lang-badge { font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 4px; }
+.lang-badge[data-lang="csharp"] { background: var(--lang-cs-bg); color: var(--lang-cs); }
+.lang-badge[data-lang="python"] { background: var(--lang-py-bg); color: var(--lang-py); }
+.lang-badge[data-lang="sql"] { background: var(--info-bg); color: var(--info); }
+.tok-kw { color: var(--tok-kw); font-weight: 600; }
+.tok-str { color: var(--tok-str); }
+.tok-com { color: var(--tok-com); font-style: italic; }
+.tok-num { color: var(--tok-num); }
+.tok-var { color: var(--tok-var); }
+.tok-attr { color: var(--tok-attr); }
+.folder-pick { margin-top: 6px; }
 .breadcrumb { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all;
   text-decoration: underline dotted; text-underline-offset: 2px; }
 .badges { display: flex; gap: 4px; flex-wrap: wrap; }
