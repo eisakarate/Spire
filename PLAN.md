@@ -8,10 +8,13 @@ Two kinds of breakage are reported separately throughout:
 - **BLOCKER**: the Batch 2 statement itself fails at deploy time. Causes: a `SCHEMABINDING` dependent, or a DEFAULT/CHECK constraint, computed column, index or key on the column.
 - **Runtime impact** (`HARD_BREAK` / `SOFT_IMPACT` / `FALSE_POSITIVE`): the statement succeeds, but dependents fail or change behaviour.
 
-Impact travels three ways, and every path is labelled `path_kind`:
+Impact travels four ways, and every path is labelled `path_kind`:
 - **schema**: object reads/writes, functions, views
 - **data**: values flowing through temp/staging tables into persisted columns that other objects read
 - **call**: a callee proc breaking propagates to the procs that call it
+- **app**: C# or Python application code that maps, queries or calls the changed object (§10)
+
+Batch 1 also accepts **C# (`.cs`) and Python (`.py`)** application sources, as files or directories, alongside `.sql`. Scanners link ORM mappings, stored-procedure calls and embedded SQL to the T-SQL catalog (§10). The UI draws each blast radius as an interactive **dependency graph**, and also as a 2D **vector-proximity map** of the Qdrant embeddings (§11).
 
 Everything LLM-related goes through one typed configuration layer and one hardened client: model roles, timeouts, inference options, structured JSON output, token budgeting, queueing, preflight/auto-pull, degraded mode and model governance. That spec is **§9**.
 
@@ -70,8 +73,15 @@ config/ollama.yaml                  # non-secret Ollama defaults (§9.1); env / 
 scripts/__init__.py
 scripts/setup_env.py                # python -m scripts.setup_env [--pull-models] [--warmup] [--recreate-collection --yes] [--json]
 src/spire/
-  config.py                         # Pydantic Settings: AppSettings{ollama, qdrant, cascade, api} (§9.1)
+  config.py                         # Pydantic Settings: AppSettings{ollama, qdrant, cascade, api, code, vector_map} (§9.1, §10.1, §11.2)
   __main__.py                       # CLI: analyze <batch1...> --migration <batch2...> [--json]
+  code/                             # application-code scanners (§10)
+    models.py                       # AppNode, AppRef, CodeStatement (line spans + refs, reused by the slicer)
+    sources.py                      # discovery, extension routing, exclude globs, module ids
+    embedded_sql.py                 # SQL template normalization (placeholders), Analyzer.analyze_sql, .cs/.py line mapping
+    csharp_scanner.py               # tree-sitter-c-sharp: EF Core / Dapper / ADO.NET mappings, proc calls, inline SQL
+    python_scanner.py               # stdlib ast: SQLAlchemy / Django / SQLModel mappings, DB-API / SQLAlchemy calls
+    app_loader.py                   # scan results → Batch1Model.app (nodes, refs, warnings)
   sql/
     batching.py                     # split_go_batches(), SqlSourceFile, SqlBatch(file, start_line, text, sha)
     identifiers.py                  # canonicalize_*; 2/3/4-part names; current-database tracking (USE)
@@ -88,7 +98,7 @@ src/spire/
     flags.py
     batch1_loader.py  batch2_extractor.py  models.py
   graph/   model.py  builder.py  ranking.py  cascade.py  blockers.py  projection.py  snapshot.py
-  vector/  embedder.py  qdrant_store.py  fake.py
+  vector/  embedder.py  qdrant_store.py  fake.py  projection.py   # projection: PCA + k-means for the vector map (§11.2)
   llm/
     ollama_client.py                # async httpx client: chat (stream+format), embed, tags, show, ps, pull, version
     payloads.py                     # build_chat_payload / build_embed_payload from Settings (single source of truth)
@@ -100,12 +110,16 @@ src/spire/
     queue.py                        # priority audit queue, concurrency, retry/backoff, pending/resume
     preflight.py                    # health/model/dimension checks, pull, warmup (shared by API + scripts)
     auditor.py  fake.py
-  api/     app.py  state.py  jobs.py  routes_{ingest,search,impact,audit,health}.py
+  api/     app.py  state.py  jobs.py  graph_view.py  routes_{ingest,search,impact,audit,health}.py
   static/  index.html  styles.css  app.js
+    vendor/                         # vendored, pinned, offline (§11.3): cytoscape.min.js, cytoscape-svg.js,
+                                    # MANIFEST.json {file, version, sha256, license}, LICENSE-* files
 tests/
   conftest.py
   fixtures/batch1/*.sql  fixtures/batch2/*.sql  fixtures/audit_cases/*.json  fixtures/expected/*.json
+  fixtures/app/csharp/OrderRepository.cs  fixtures/app/python/order_service.py   # §10.6
   test_tsql_parser.py  test_cascade_engine.py  test_hybrid_auditor.py  test_api_ui.py
+  test_app_code_scanner.py          # §10.7
   test_ollama_config.py             # settings, payloads, slicer, AuditVerdict, failure handling, preflight (§9.9)
   test_sqlserver_oracle.py          # optional, marker "sqlserver"
 ```
@@ -242,10 +256,22 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
 - Ids:
   - `table:` `column:` `view:` `proc:` `func:` `trigger:` `constraint:` `synonym:` `temp:##x`
   - `ocol:` (view/TVF column `ocol:dbo.v.col`, result set `ocol:dbo.p.rs1.col`, output param `ocol:dbo.p.@x`)
+  - application ids (§10) **keep source case**, because C# is case-sensitive:
+    - `cs_class:SpireSales.Data.Order`
+    - `cs_method:SpireSales.Data.OrderRepository.CountShipped` (overloads get `#2`, `#3`, …)
+    - `py_module:order_service`, `py_class:order_service.Order`, `py_function:order_service.open_orders`
+    - Python module paths are relative to the scan root and dotted.
+- SQL names found in application code are canonicalized with the rules above. Application scanners **never create SQL nodes**: unresolved names go to the app node's `unresolved_refs`.
 
 ### 4.2 Graph schema (`nx.MultiDiGraph`; edge key = kind; direction = **provider → consumer**)
 **Node attributes**
-- **All nodes:** `id`, `kind`, `partition` (`entity` = table/column/ocol/temp; `program` = view/proc/func/trigger/constraint; `alias` = synonym), `name`, `schema`, `database`, `external`, `source_file`, `start_line`, `end_line`, `definition`, `hits_authority`, `hits_hub`, `unresolved_refs`.
+- **All nodes:** `id`, `kind`, `partition` (`entity` = table/column/ocol/temp; `program` = view/proc/func/trigger/constraint **and the app kinds `cs_class`/`cs_method`/`py_module`/`py_class`/`py_function`**; `alias` = synonym), `name`, `schema`, `database`, `external`, `source_file`, `start_line`, `end_line`, `definition`, `hits_authority`, `hits_hub`, `unresolved_refs`.
+- **app nodes:**
+  - `language` (`csharp` | `python`)
+  - `file_path`, `start_line`, `end_line`, `signature`
+  - `framework_tags` (e.g. `ef_core`, `dapper`, `ado_net`, `sqlalchemy`, `django`, `sqlmodel`, `pyodbc`, `pymssql`)
+  - `parent` (the containing class or module id)
+  - `class_role` (`entity` | `context` | `repository` | `other`; classes only)
 - **column:** `data_type`, `nullable`, `is_pk`, `is_computed`, `computed_expr`, `persisted`.
 - **ocol:** `ocol_kind` (view|tvf|result_set|output_param), `ordinal`, `rs_index`, `data_type`.
 - **func:** `func_type`, `params`, `return_type`.
@@ -267,15 +293,29 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
 | `schema_bound` | column / table → schemabound object | `columns` |
 | `resolves_to` | synonym → target | structural |
 | `references` | view / TVF → program using it as a source (object level) | `clauses`, `lines` |
+| `app_maps_entity` | table / column → `cs_class` / `py_class` | `property`, `clr_type` / `orm_type`, `nullable`, `mapping` (`attribute` \| `fluent` \| `convention`), `lines`, `weight` |
+| `app_reads` | table / column / view / ocol → app method / function / module | `api`, `lines`, `via_entity`, `whole_entity`, `literal_conflicts`, `confidence_source`, `weight` |
+| `app_writes` | table / column → app method / function | `op`, `api`, `lines`, `via_entity`, `confidence_source`, `weight` |
+| `app_calls_proc` | proc → app method / function | `api`, `lines`, `param_bindings` (names passed), `positional_args` (count or null), `output_params`, `confidence_source`, `weight` |
+| `app_contains` | `cs_class` → `cs_method`; `py_module` → `py_class` / `py_function` | structural: HITS closure and UI grouping; **never traversed by the cascade** |
 | `has_constraint`, `has_column`, `fires`, `fk`/`fk_rev` | as before | |
 
 The core read/write relation is bipartite (entity ↔ program). `invokes` and `exec_by` are typed program→program shortcuts, and ocols keep view/TVF/proc result chains bipartite.
+
+**App edges always point SQL → app** (provider → consumer), including `app_writes`, which records a dependency, not the direction values flow. Application code never provides anything to a SQL node, so **adding application files cannot change any SQL node's hop or severity** (asserted in §10.7-G).
+
+Weights by `confidence_source`:
+- `orm` = 1.0: attribute, fluent or convention mappings, and explicit stored-procedure APIs
+- `embedded_sql` = 0.85: SQL text parsed by sqlglot, including `EXEC` text and ODBC `{CALL …}`
+- `heuristic` = 0.5: name-based accessors, and catalog mentions in strings that do not parse
 
 ### 4.3 HITS
 - Run on the **dependency view** (edges reversed to consumer → provider, except `writes`). `exec_by` is reversed to caller → callee, so orchestrating procs gain hub score.
   - Column-level `has_constraint` is included reversed (a constraint depends on its columns).
   - **Call closure:** a caller also depends on what its callees depend on, at weight 0.5 per call level (up to 4 levels).
 - Table authority adds its columns' authority.
+- **Application nodes** take part in HITS through their `app_*` edges, reversed like `reads`. A container (`cs_class` with `class_role` repository/context/other, or `py_module`) also depends on everything its `app_contains` members depend on, at weight 1.0. A data-access repository or service therefore earns hub score for every table its methods touch.
+- Without application files the graph is unchanged, and `expected/hits_scores.json` must stay byte-identical.
 - Sparse power iteration to Δ<1e-8 (≤100 iterations), normalized to max=1.
 
 ### 4.4 Mutation events (Batch 2)
@@ -299,6 +339,10 @@ Events are analysed against the Batch 1 baseline. A rolling catalog resolves nam
 - Vector size comes from `settings.ollama.embed_dim` (768) and is checked at startup against both the model (`/api/show` → `embedding_length`) and the existing collection (§9.6).
 - Long definitions are split into chunks on statement boundaries, at most `embed_chunk_tokens` (1,500) each, so they fit `embed_num_ctx` (2048).
 - Payload extra: `embed_status: indexed | pending_embeddings` (degraded mode, §9.7).
+- Application nodes are indexed alongside SQL objects (§10.5):
+  - `object_type` values `CS_CLASS`, `CS_METHOD`, `PY_MODULE`, `PY_CLASS`, `PY_FUNC`
+  - new payload fields `language` (`sql` | `csharp` | `python`; SQL points get `sql`), `orm_framework`, `parent`
+  - `reads_tables` / `writes_tables` / `reads_columns` / `calls_procs` filled from the `app_*` edges
 
 Payload:
 ```json
@@ -314,7 +358,7 @@ Payload:
   "literal_mentions": [], "hits_authority": 0.03, "hits_hub": 0.92, "chunk": 0, "workspace": "default" }
 ```
 Payload indexes:
-- keyword: `object_type`, `func_type`, `reads_tables`, `writes_tables`, `reads_columns`, `reads_functions`, `reads_views`, `calls_procs`, `called_by`, `workspace`
+- keyword: `object_type`, `func_type`, `reads_tables`, `writes_tables`, `reads_columns`, `reads_functions`, `reads_views`, `calls_procs`, `called_by`, `workspace`, `language`, `orm_framework`
 - bool: every `has_*`/`uses_*`/`is_*` flag
 - float: `hits_hub`
 
@@ -332,7 +376,13 @@ Payload indexes:
   - literal conflicts
   - call path, plus whether the call is in TRY/CATCH and the predicted callee severity
   - data path
-- **Output**: JSON constrained by Ollama's `format` to `AuditVerdict` (`severity`, `confidence`, `affected_lines`, `reason`, `suggested_tsql_fix`) and validated again with Pydantic. Invalid output → one retry, then status `unparsed`, keeping the heuristic badge (§9.5).
+- **Output**: JSON constrained by Ollama's `format` to `AuditVerdict` (`severity`, `confidence`, `affected_lines`, `reason`, `suggested_tsql_fix`, `suggested_app_fix`) and validated again with Pydantic. Invalid output → one retry, then status `unparsed`, keeping the heuristic badge (§9.5).
+- **Application candidates** (§10.5) use an app prompt template. The candidate context is the C#/Python slice, not SQL. Known facts add:
+  - mapping facts (`Order.OrderStatus (string) ↔ dbo.orders.status, now int`)
+  - parameter bindings against the new signature
+  - the embedded SQL with resolved refs
+  - the callee's predicted severity
+- `PROMPT_VERSION` becomes `audit-v2`. It is part of the cache key.
 - **Queue**: concurrency 1 by default, ordered by priority = hop decay × HITS authority (§9.5). Progress is streamed over SSE.
 - **Cache key**: `(event_id, node_id, model, model_digest, PROMPT_VERSION, options_hash, sha(inputs))`.
 
@@ -343,27 +393,34 @@ Payload indexes:
 | `GET /api/health` | aggregate status: `{api, qdrant, ollama: "ready"\|"degraded"\|"offline", workspace}` |
 | `GET /api/health/ollama` | preflight report (§9.6): reachability, version, models present/resolved, digests, `embedding_length`, `context_length`, loaded models and VRAM, warnings |
 | `GET /api/audit/queue` / `POST /api/audit/queue/resume` | queue state (`queued/running/done/pending_ollama/failed`) / resume pending items once Ollama is back |
-| `POST /api/batches/1` / `POST /api/batches/2` (multipart `files[]`) | ingestion jobs (409 if Batch 2 comes before Batch 1; 415 if a file is not `.sql`) |
-| `GET /api/jobs/{id}/events` SSE | stages split→catalog→resolve→lineage→graph→hits→embed→index→events; `counts`, `warning`, `complete`, `error` |
+| `POST /api/batches/1` / `POST /api/batches/2` (multipart `files[]`) | ingestion jobs. Batch 1 accepts `.sql`, `.cs` and `.py`; Batch 2 accepts `.sql`. 409 if Batch 2 comes before Batch 1; 415 for other extensions; 400 if Batch 1 has no `.sql` |
+| `GET /api/jobs/{id}/events` SSE | stages split→catalog→resolve→lineage→**scan_code**→graph→hits→embed→index→events; `counts` (adds `cs_classes`, `cs_methods`, `py_modules`, `py_classes`, `py_functions`, `app_edges`), `warning`, `complete`, `error` |
 | `GET /api/summary` | counts, flags, events, top authority/hub |
-| `GET /api/search?q=&mode=&types=TABLE,VIEW,PROC,TRIGGER,FUNC,SYNONYM&func_types=&flags=select_star,dynamic_sql,schemabound,insert_exec,positional_insert&limit=` | hybrid search; exact mode also matches synonyms (returned with their target) |
+| `GET /api/search?q=&mode=&types=TABLE,VIEW,PROC,TRIGGER,FUNC,SYNONYM,CS_CLASS,CS_METHOD,PY_MODULE,PY_CLASS,PY_FUNC&languages=sql,csharp,python&func_types=&flags=select_star,dynamic_sql,schemabound,insert_exec,positional_insert&limit=` | hybrid search; exact mode also matches synonyms (returned with their target) |
 | `GET /api/nodes/{id}`, `/source`, `/call-graph?depth=3` | node card; source with highlights; caller/callee tree with arg bindings |
 | `GET /api/events` | event list |
 | `GET /api/events/{id}/blast-radius?max_hops=4&decay=0.6&data_paths=false` | `{event, target_authority, blockers, info, hops:{"1":[…],"2":[…],"3+":[…]}, edges}`; each node has `path_kind`, `paths`, `resolved_refs [{line, text, alias, binds_to}]` |
 | `GET /api/events/{id}/audit/{node_id}` SSE | one audit. Events: `audit_started`, `severity` (sent early, as soon as the streamed JSON contains it), `reason_delta`, `verdict{AuditRecord}`, `audit_error{kind}` |
 | `POST /api/events/{id}/audit-all` → `{job_id}`, progress on `/api/jobs/{id}/events` | queued audits. Events: `queued{order}`, per item the events above, `progress{done,total}`, `pending_ollama{remaining}` |
+| `GET /api/events/{id}/graph-view?max_hops=&decay=&data_paths=&layers=&path_kinds=&severities=&via=` | graph-ready `nodes[]`, `edges[]` and a server-built `mermaid` string (§11.1) |
+| `GET /api/events/{id}/vector-map?related=3&limit=150` | 2D projection of the radius and its semantic neighbours: `points[]`, `clusters[]`, `notice` (§11.2) |
 
 ### 4.8 UI (`static/`, vanilla JS, no build)
 - **Ingestion panel**: two drop zones, per-stage progress, count chips (also synonyms, result sets, call edges).
 - **Search & explorer**: filters as in §4.7. Node cards show a **call tree** and *Related objects*.
+  - **Language chips** (SQL / C# / Python) and the app object types; app node cards show the language, framework tags, parent and file.
+  - Folder upload (`webkitdirectory`) for Batch 1.
 - **Cascade view**:
+  - sub-tabs **Cards | Graph | Vector map** (§11.3)
   - a blocker strip and an info strip
-  - Hop 1 / Hop 2 / Hop 3+ columns; cards have a path-kind icon (schema ◆ / data ⇢ / call ↑), impact, A/H, a severity badge and the path breadcrumb
+  - Hop 1 / Hop 2 / Hop 3+ columns; cards have a path-kind icon (schema ◆ / data ⇢ / call ↑ / app ‹›), a `C#` / `Py` language badge on app cards, impact, A/H, a severity badge and the path breadcrumb
   - hovering a breadcrumb shows alias bindings (`o → dbo.orders`, `CurrentStatus ← o.Status`)
 - **Inspector**: the Batch 2 statement next to the candidate definition, with **alias-resolved reference lines highlighted** and a tooltip per line showing the binding. Below them:
   - the streamed `reason` and a **confidence meter**
   - `affected_lines` highlighted in a second colour
   - copyable `suggested_tsql_fix`
+  - **syntax-aware highlighting** for SQL, C# and Python (a small built-in tokenizer: keywords, strings, comments; no library)
+  - both `suggested_tsql_fix` and `suggested_app_fix` when present, each labelled with its language
   - a "context sliced" notice listing the kept line ranges when §9.4 applied
 - **LLM status in the UI**:
   - header shows the Ollama status pill (ready / degraded / offline), with the resolved audit model + digest on hover
@@ -384,6 +441,7 @@ BFS from the event target over provider→consumer edges.
   | `reads`, `invokes`, `computes`, `produces`, `derives` into ocols | schema |
   | `derives` into **persisted** columns, then that column's `reads` | data |
   | `exec_by` (callee → caller) | call |
+  | `app_maps_entity`, `app_reads`, `app_writes`, `app_calls_proc` → application node | app (§10.4) |
   | `fk` (constraint events) | schema |
   | `writes→fires`, and whole-table stale-data paths | data; only with `data_paths=true` |
 
@@ -401,6 +459,12 @@ BFS from the event target over provider→consumer edges.
   - `param_type_conflict`: the column against a variable or parameter of another type family, or a shorter string. This includes EXEC, UDF and TVF arguments.
   - `implicit_conversion` / `precision_overflow_risk`: values written into catalog columns or declared locals of another family, or of a narrower type.
 - **Call-chain direction**: impact flows **callee → caller only**. A caller's breakage never affects the procs it calls; `usp_writeauditentry` is asserted *not* to be in the radius.
+- **Application nodes** (§10.4):
+  - Each application node reached adds one hop.
+  - Application nodes are leaves: propagation never continues from them.
+  - Their path keeps `upstream_kind` (`schema` | `data` | `call`) for the UI and the LLM facts.
+  - App severity follows the table in §10.4.
+  - SQL-node results are identical with and without application files.
 - `impact(n) = max over paths Π(edge.weight) · decay^(hop-1) · (0.5 + 0.5·hits_hub(n))`. Defaults: decay 0.6, max_hops 4. A data path adds ×0.8.
 - **Heuristic severity**:
   - **hard**:
@@ -465,8 +529,14 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M8** FastAPI | `api/*`, lifespan preflight + health poller + resume (§9.6–9.7) | api_ui group A; `test_ollama_config.py` group E (degraded mode) |
 | **M9** Web UI | `static/*` | api_ui groups B–C + manual checklist |
 | **M10** Docs | README/CLAUDE.md; prototype archived | fresh-clone walkthrough |
+| **M11** App-code scanners | `code/*`; pinned `tree-sitter==0.27.0`, `tree-sitter-c-sharp==0.24.0`; `code` settings section | app groups A–E (§10.7) |
+| **M12** App graph + cascade + HITS | `model.py` app kinds/edges, `builder.py`, `cascade.py` app rules (§10.4), `ranking.py` container closure, CLI lists app nodes | app groups F–H; all existing suites unchanged |
+| **M13** Qdrant + cross-language LLM | payload/indexes (§4.5); `prompts.py` app template + facts; `slicer.py` app statements; `AuditVerdict.suggested_app_fix`; `PROMPT_VERSION` `audit-v2` | app group I; 3 app `audit_cases` (mock + `live`) |
+| **M14** App API, UI & docs | ingest/search/counts, language chips, `C#`/`Py` badges, syntax highlighting, folder picker; README / CLAUDE.md | api_ui additions; E2E step 9 |
+| **M15** Graph-view & vector-map API | `api/graph_view.py` (payload + Mermaid), `vector/projection.py` (PCA, k-means, coupling), routes, `vector_map` settings | api_ui groups D–E (§11.4) |
+| **M16** Graph & vector UI | `static/vendor/` (Cytoscape.js + cytoscape-svg + MANIFEST), Cards / Graph / Vector map tabs, layouts, encodings, filters, inspector sync, SVG/PNG/Mermaid export | api_ui group B additions; E2E steps 10–11; manual checklist |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [ ] M11 · [ ] M12 · [ ] M13 · [ ] M14 · [ ] M15 · [ ] M16
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 
@@ -477,13 +547,14 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 ### 8.0 Layers, markers & commands
 | Layer | Marker | Needs | Run |
 |---|---|---|---|
-| Parser / lineage / graph / cascade / prompts / Ollama config, slicer and failure handling (respx) / API (fakes) / static UI | *(default)* | nothing | `pytest` |
+| Parser / lineage / graph / cascade / **app-code scanners** / prompts / Ollama config, slicer and failure handling (respx) / API (fakes) / static UI | *(default)* | nothing | `pytest` |
 | Qdrant container | `integration` | `qdrant-local` running (or `docker compose up -d qdrant`) | `pytest -m integration` |
 | Ollama model | `live` | native Ollama + `qwen3:8b` + `nomic-embed-text` (`python -m scripts.setup_env --pull-models`) | `pytest -m live` |
 | Browser E2E | `e2e` | `playwright install chromium` | `pytest -m e2e` |
 | SQL Server ground truth (optional) | `sqlserver` | `docker compose --profile mssql up -d` | `pytest -m sqlserver` |
+| Mermaid CLI cross-check (optional) | `mermaid` | `mmdc` on PATH | `pytest -m mermaid` |
 
-- `addopts = -m "not integration and not live and not e2e and not sqlserver"`. Marked tests skip when their service is unreachable.
+- `addopts = -m "not integration and not live and not e2e and not sqlserver and not mermaid"`. Marked tests skip when their service is unreachable.
 - Single test: `pytest "tests/test_cascade_engine.py::test_scenario_hops[b2_06]" -q`.
 - **Expected JSON is hand-authored from the tables below *before* implementation (test-first)**. Only `hits_scores.json` is generated (`pytest --update-golden`, then the diff is reviewed).
 
@@ -1420,3 +1491,804 @@ class AuditRecord(BaseModel):                        # server envelope, what the
 - `prompt_eval_count ≤ num_ctx − num_predict`.
 - The measured time-to-first-token is under `generate_read_s`.
 - tokens/s is appended to the performance ledger (no threshold asserted).
+
+---
+
+## 10. Application code (C# / Python)
+
+### 10.1 Ingestion & discovery (`code/sources.py`, `code/app_loader.py`)
+- **Inputs.** Batch 1 takes `.sql`, `.cs` and `.py` files or directories, from the CLI (`analyze <paths…>`) or an
+  upload. A Batch 1 without any `.sql` is rejected, because app code needs a catalog to link to.
+- **Excluded by default** (`code.exclude_globs`):
+  - `**/bin/**`, `**/obj/**`, `**/.venv*/**`, `**/node_modules/**`, `**/__pycache__/**`
+  - `**/Migrations/**` (EF) and `**/migrations/**` (Django): these describe schema history, not runtime access
+- **Limits and settings:**
+  - `code.max_file_bytes` (2 MiB). Bigger files are skipped with a warning.
+  - `code.languages` (`[csharp, python]`).
+  - Env: `SPIRE_CODE_EXCLUDE` (comma list, appended) and `SPIRE_CODE_LANGUAGES`.
+- **Order.** The scan runs after SQL lineage (stage `scan_code`), so the full catalog and the procedure
+  signatures and result sets are available. It feeds `Batch1Model.app`, which `builder.py` turns into app nodes
+  and `app_*` edges.
+- **Embedded SQL** (`code/embedded_sql.py`):
+  - **Normalization.** Template holes in **value positions** become parameters `@__p0`, `@__p1`, …:
+    - Python: `{expr}`, `?`, `%s`, `%(name)s`, `:name`
+    - C#: `{0}`, `{expr}`
+
+    sqlglot parses these as variables of unknown type, so they never create false `literal_type_conflict`s.
+  - Holes in **name positions** (`FROM {table}`) become `__dyn_n__`, giving `dynamic_unresolved`,
+    `needs_review` and weight 0.5.
+  - **Constant propagation.** Local string constants are propagated within one method or function: `const`
+    fields, and locals assigned a literal or a concatenation of literals and constants before use.
+  - **Lineage.** The normalized text goes through `Analyzer.analyze_sql()` (the same resolver as Batch 1), so
+    aliases, CTEs and synonyms bind exactly as in T-SQL.
+  - **Line mapping.** Each SQL line maps to the source line: literal start line + newline offset. Verbatim,
+    raw and implicitly concatenated literals are handled.
+  - **Fallback.** Text that does not parse falls back to the literal-mention scan of `dynamic_sql.py`
+    (weight 0.5).
+
+### 10.2 C# scanner (`code/csharp_scanner.py`)
+tree-sitter + tree-sitter-c-sharp, pinned. `TestTreeSitterContract` locks the node types used. Granularity:
+- `cs_class` for entity classes (`class_role=entity`), `DbContext` subclasses (`context`) and classes with
+  data-access methods (`repository`)
+- `cs_method` for methods with data access
+
+| Pattern | Detection | Edge (weight) |
+| --- | --- | --- |
+| `[Table("Orders", Schema = "dbo")]`, `[Column("Status")]` | attributes on class / property | `app_maps_entity` (1.0), `mapping=attribute` |
+| `modelBuilder.Entity<T>().ToTable("T", "dbo")`, `.Property(x => x.P).HasColumnName("C")` | fluent calls in `OnModelCreating` | `app_maps_entity` (1.0), `mapping=fluent`, lines point at the fluent call |
+| Convention | entity → table via the `DbSet<T>` property name, then the class name; property → column of the same name (case-insensitive) when the catalog has it | `app_maps_entity` (1.0), `mapping=convention` |
+| LINQ on `DbSet<T>` chains (`_db.Orders.Where(o => o.OrderStatus == "Open")`) | lambda parameters bind to the entity; member access → mapped column; comparisons with literals are checked like T-SQL comparisons | `app_reads` (1.0, `via_entity`); materializing the whole entity → `whole_entity=true` on every mapped column |
+| `SqlCommand("dbo.usp_X", conn) { CommandType = CommandType.StoredProcedure }` + `new SqlParameter("@P", …)` / `Parameters.Add*("@P", …)` | object initializer or `cmd.CommandType =` assignment | `app_calls_proc` (1.0), `param_bindings`, `output_params` (`Direction = Output`) |
+| Dapper `Query*/Execute*("dbo.usp_X", param, commandType: CommandType.StoredProcedure)` | `DynamicParameters.Add("@P", …)` or an anonymous object `new { P = … }` (property names → `@P`) | `app_calls_proc` (1.0) |
+| `FromSqlRaw`, `FromSqlInterpolated`, `ExecuteSqlRaw(Async)`, `SqlQuery`, `SqlCommand(text)`, Dapper with SQL text | string kinds: regular, verbatim `@""`, interpolated `$""` / `$@""`, raw `"""…"""`; `+` concatenation | embedded SQL → `app_reads` / `app_writes` / `app_calls_proc` (0.85) |
+| `FromSql*` with `SELECT *` materialized into an entity | entity type from `DbSet<T>` | `app_reads` on every catalog column of the table, flag `select_star_entity` |
+| `reader["Col"]`, `reader.GetOrdinal("Col")`, `reader.Get*(…)` with a name | binds to the result-set ocols (or the read table) of the command run in the same method | `app_reads` (0.5, heuristic) |
+
+### 10.3 Python scanner (`code/python_scanner.py`)
+stdlib `ast`. Granularity:
+- `py_module` for each file with data access or models
+- `py_class` for mapped models
+- `py_function` for functions and methods with data access, with module-level code attributed to the
+  `py_module`
+
+| Pattern | Detection | Edge (weight) |
+| --- | --- | --- |
+| SQLAlchemy declarative: `__tablename__`, `__table_args__ = {"schema": "dbo"}`, `Column("Status", String(20))`, `mapped_column("Status", …)`, the attribute name when no column name is given | class body | `app_maps_entity` (1.0), `orm_type` from the type call |
+| Django: `class Meta: db_table = "Orders"`, `models.CharField(db_column="Status", max_length=20)` | class body | `app_maps_entity` (1.0) |
+| SQLModel: `class Order(SQLModel, table=True)`, `Field(sa_column=Column(…))` | class keywords | `app_maps_entity` (1.0) |
+| Plain Pydantic models / dataclasses | **not mapped** unless they declare a table (`table=True` or `__tablename__`) | — |
+| ORM reads `session.get(Model, …)`, `session.query(Model)`, `select(Model)` | model class resolved by name within the module or its imports | `app_reads` (1.0), `whole_entity=true` |
+| ORM writes `session.add(Model(…))`, `Model.__table__.insert()` | — | `app_writes` (1.0) |
+| `cursor.execute(sql, …)`, `executemany`, `session.execute(text(sql))`, `conn.exec_driver_sql(sql)` | SQL from a literal, an f-string, adjacent literals, `+`, `%` formatting, or a local constant | embedded SQL (0.85) |
+| `cursor.callproc("dbo.usp_X", (a, b))` | positional argument count recorded | `app_calls_proc` (1.0), `positional_args=2` |
+| ODBC call escape `"{CALL dbo.usp_X(?, ?)}"` | rewritten to `EXEC` before parsing | `app_calls_proc` (0.85) |
+| `row.Col`, `row["Col"]` on rows of the query or proc executed in the same function | result-set ocols or the read table | `app_reads` (0.5, heuristic) |
+
+### 10.4 Application cascade & severity rules (`cascade.py`)
+
+**Traversal.**
+- An affected SQL node reaches its application consumers through `app_*` edges, with `path_kind = "app"` and
+  `upstream_kind` = the kind of the path so far.
+- Each application node adds one hop.
+- Application nodes are leaves.
+- A **hard** SQL program reaches every app consumer object-level.
+- A **soft** program reaches only app nodes that read its affected result-set columns or output parameters.
+- A data path (affected persisted column) reaches every app reader or mapper of that column.
+
+**Severity rules.**
+
+| Event | Application evidence | Severity / flag |
+| --- | --- | --- |
+| DROP_COLUMN, RENAME_COLUMN | mapped property (any `mapping`), whole-entity query of an entity mapping the column, or embedded SQL naming the column | **hard** `mapped_column_missing` (EF / SQLAlchemy select every mapped column) |
+| DROP_COLUMN | `SELECT *` materialized into an entity that does **not** map the column | soft `select_star_entity`, `needs_review` |
+| DROP_TABLE, RENAME_TABLE | any mapping or reference | **hard** |
+| ADD_COLUMN (NOT NULL, no default) | entity insert, or embedded `INSERT` without that column | **hard** `missing_required_column` |
+| TYPE_CHANGE | C# property CLR type incompatible with the new SQL type family | **hard** `clr_type_mismatch` (EF materialization throws `InvalidCastException`) |
+| TYPE_CHANGE | Python ORM column type incompatible | soft `orm_type_mismatch` (values pass through untyped on read) |
+| TYPE_CHANGE | embedded SQL literal or parameter conflicts (the T-SQL rules of §5.1) | **hard** `literal_type_conflict` / soft `param_type_conflict` |
+| TYPE_CHANGE with `implicit_nullability_change` or `nullability_relaxed` | non-nullable C# property (value type, or `string` without `?`) | soft `nullable_mismatch` |
+| NULLABILITY_TIGHTENED | app write that may store NULL (nullable property written, or a NULL literal/parameter in embedded SQL) | soft `null_write_risk` |
+| OBJECT_REDEFINED (proc) | passes a removed parameter, or omits a new parameter without a default | **hard** `signature_change` |
+| OBJECT_REDEFINED (proc) | positional argument count ≠ new parameter count (`callproc`, positional `EXEC`) | **hard** `param_count_mismatch` |
+| OBJECT_REDEFINED (proc) | a parameter's type changed | soft `param_type_conflict` |
+| OBJECT_REDEFINED (proc / view) | reads a result-set or view column by name that was removed | **hard** `output_column_removed` |
+| hard callee proc / view / function | `app_calls_proc` / `app_reads` | **hard** (no TRY/CATCH softening for app code in v1) |
+| soft callee | affected result-set column or output parameter read | soft `result_set_type_change` / data |
+| any | only 0.5 (heuristic) edges reach the node | at most soft, `needs_review` |
+
+**Invariant.** SQL-node hops, severities, blockers and paths are identical with and without application files.
+SQL impact scores may shift slightly, because HITS hub values are renormalized.
+
+### 10.5 HITS, Qdrant & LLM triage
+- **HITS:** see §4.3.
+- **Qdrant:**
+  - see §4.5
+  - an app node's document text is its source (method, function or class), chunked on statement boundaries
+    like SQL, with `search_document:` prefixes
+- **Prompt** (`prompts.py`, `PROMPT_VERSION = "audit-v2"`):
+  - The app template system prompt names the language and asks whether this C#/Python code fails or changes
+    behaviour after the migration.
+  - User message:
+    - the Batch 2 statement
+    - the effective table DDL
+    - the **sliced app code** (line-numbered)
+    - Known facts:
+      - mappings: property ↔ column, CLR/ORM type vs. new type
+      - embedded SQL with its resolved refs and lines
+      - parameter bindings vs. the new signature
+      - the callee's predicted severity
+      - the upstream path
+      - the heuristic flags
+- **Slicer** (`slicer.py`; statements come from `code/models.CodeStatement` spans):
+  - always keep the class/method/function signatures, ORM attributes and mapped property declarations, and
+    `using`/`import` lines for the data-access libraries
+  - keep every statement with a resolved ref to the target, every `SqlParameter` / `DynamicParameters.Add` /
+    `cursor.execute` / `callproc` block, and ±15 context lines
+  - same 4,500-token budget and degradation ladder as §9.4
+- **AuditVerdict** adds `suggested_app_fix: str | None`.
+  - C# fixes are checked with tree-sitter (no `ERROR` nodes), Python fixes with `ast.parse`. Failures are
+    flagged `app_fix_unparsed`, shown with a caution.
+  - SQL candidates leave it null.
+- **Audit queue priority:** unchanged (§9.5). App nodes with `needs_review` go first.
+
+### 10.6 Fixtures (`tests/fixtures/app/`) & expected outcomes (`expected/app_b2_*.json`)
+
+**`csharp/OrderRepository.cs`**
+```csharp
+using System.ComponentModel.DataAnnotations.Schema;
+using System.Data;
+using Dapper;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+
+namespace SpireSales.Data;
+
+[Table("Orders", Schema = "dbo")]
+public class Order
+{
+    public int OrderId { get; set; }
+    public int CustomerId { get; set; }
+    [Column("Status")]
+    public string OrderStatus { get; set; } = "Open";          // property name differs from the column
+    public decimal SubTotal { get; set; }
+    public DateTime OrderDate { get; set; }
+}
+
+public class Customer                                           // mapped by the fluent API below
+{
+    public int CustomerId { get; set; }
+    public string CustomerCode { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string? Email { get; set; }
+}
+
+public class SalesContext : DbContext
+{
+    public DbSet<Order> Orders => Set<Order>();
+    public DbSet<Customer> Customers => Set<Customer>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<Customer>().ToTable("Customers", "dbo");
+        modelBuilder.Entity<Customer>().Property(c => c.Name).HasColumnName("FullName");
+    }
+}
+
+public class OrderRepository
+{
+    private readonly SalesContext _db;
+    private readonly string _connectionString;
+
+    public OrderRepository(SalesContext db, string connectionString)
+    {
+        _db = db;
+        _connectionString = connectionString;
+    }
+
+    // EF Core LINQ: whole-entity read + literal predicate
+    public Task<List<Order>> GetOpenOrdersAsync() =>
+        _db.Orders.Where(o => o.OrderStatus == "Open").ToListAsync();
+
+    // EF Core raw SQL, interpolated: SELECT * materialized into Customer
+    public Task<List<Customer>> FindByCodeAsync(string code) =>
+        _db.Customers.FromSqlInterpolated($"SELECT * FROM dbo.Customers WHERE CustomerCode = {code}").ToListAsync();
+
+    // EF Core raw SQL write with a positional placeholder
+    public Task<int> CloseOrderAsync(int orderId) =>
+        _db.Database.ExecuteSqlRawAsync("UPDATE dbo.Orders SET Status = 'Closed' WHERE OrderId = {0}", orderId);
+
+    // ADO.NET inline SQL, verbatim multi-line string
+    public int CountShipped()
+    {
+        using var conn = new SqlConnection(_connectionString);
+        using var cmd = new SqlCommand(@"
+            SELECT COUNT(*)
+            FROM dbo.Orders AS o
+            WHERE o.Status = 'Shipped'", conn);
+        conn.Open();
+        return (int)cmd.ExecuteScalar();
+    }
+
+    // Dapper stored procedure with DynamicParameters (incl. OUTPUT)
+    public async Task<int> ProcessBatchAsync(string status)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        var p = new DynamicParameters();
+        p.Add("@Status", status);
+        p.Add("@LastStatus", dbType: DbType.String, size: 20, direction: ParameterDirection.Output);
+        p.Add("@ProcessedCount", dbType: DbType.Int32, direction: ParameterDirection.Output);
+        await conn.ExecuteAsync("dbo.usp_ProcessOrderBatch", p, commandType: CommandType.StoredProcedure);
+        return p.Get<int>("@ProcessedCount");
+    }
+
+    // Dapper stored procedure with an anonymous parameter object
+    public async Task<IEnumerable<dynamic>> SearchCustomersAsync(string pattern)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        return await conn.QueryAsync("dbo.usp_SearchCustomers",
+            new { NamePattern = pattern, SortColumn = "Email" },
+            commandType: CommandType.StoredProcedure);
+    }
+
+    // ADO.NET stored procedure + SqlParameter + reader by column name
+    public async Task<string?> GetCurrentStatusAsync(int customerId)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        await using var cmd = new SqlCommand("dbo.usp_GetCustomerStatusReport", conn)
+        {
+            CommandType = CommandType.StoredProcedure
+        };
+        cmd.Parameters.Add(new SqlParameter("@CustomerId", SqlDbType.Int) { Value = customerId });
+        await conn.OpenAsync();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        return await reader.ReadAsync() ? (string)reader["CurrentStatus"] : null;
+    }
+}
+```
+
+**`python/order_service.py`**
+```python
+"""Order service: SQLAlchemy models + raw DB-API access to SpireSales (Spire app-code fixture)."""
+from __future__ import annotations
+
+import pymssql
+import pyodbc
+from sqlalchemy import Column, Integer, Numeric, String, text
+from sqlalchemy.orm import Session, declarative_base
+
+Base = declarative_base()
+
+
+class Order(Base):
+    __tablename__ = "Orders"
+    __table_args__ = {"schema": "dbo"}
+
+    order_id = Column("OrderId", Integer, primary_key=True)
+    customer_id = Column("CustomerId", Integer, nullable=False)
+    status = Column("Status", String(20), nullable=False)
+    sub_total = Column("SubTotal", Numeric(12, 2), nullable=False)
+
+
+class OrderSummary(Base):
+    __tablename__ = "OrderSummary"
+    __table_args__ = {"schema": "dbo"}
+
+    order_id = Column("OrderId", Integer, primary_key=True)
+    current_status = Column("CurrentStatus", String(20), nullable=False)
+    status_rank = Column("StatusRank", Integer, nullable=False)
+
+
+def latest_status(session: Session, order_id: int) -> str:                  # ORM whole-entity read
+    return session.get(Order, order_id).status
+
+
+def open_orders(session: Session, customer_id: int):                        # text(), adjacent literals
+    return session.execute(
+        text("SELECT o.OrderId, o.Status FROM dbo.Orders AS o "
+             "WHERE o.Status <> 'Closed' AND o.CustomerId = :customer_id"),
+        {"customer_id": customer_id},
+    ).all()
+
+
+def orders_by_status(conn: pyodbc.Connection, status: str) -> list[str]:   # EXEC + row accessor
+    cur = conn.cursor()
+    cur.execute("EXEC dbo.usp_GetOrdersByStatus @Status = ?", status)
+    return [row.Status for row in cur.fetchall()]
+
+
+def refresh_rankings(conn: pyodbc.Connection) -> None:                     # ODBC call escape
+    conn.cursor().execute("{CALL dbo.usp_RefreshStatusRanking}")
+
+
+def mark_shipped(conn: pyodbc.Connection, order_ids: list[int]) -> int:   # f-string write
+    placeholders = ", ".join("?" for _ in order_ids)
+    sql = f"UPDATE dbo.Orders SET Status = 'Shipped' WHERE OrderId IN ({placeholders})"
+    cur = conn.cursor()
+    cur.execute(sql, *order_ids)
+    return cur.rowcount
+
+
+def customer_report(conn: pyodbc.Connection, customer_id: int):            # concatenation + local constant
+    table = "dbo.OrderSummary"
+    sql = "SELECT CurrentStatus, StatusRank FROM " + table + " WHERE CustomerId = ?"
+    return conn.cursor().execute(sql, customer_id).fetchall()
+
+
+def search_customers(conn: pymssql.Connection, pattern: str, sort: str = "FullName"):   # positional callproc
+    cur = conn.cursor()
+    cur.callproc("dbo.usp_SearchCustomers", (pattern, sort))
+    return cur.fetchall()
+```
+
+**Expected graph facts** (`app_b2_*.json` also carries these as `graph` assertions):
+
+C# mappings:
+- `cs_class Order` maps `dbo.orders` and its columns `orderid`, `customerid`, `status` (through `OrderStatus`,
+  `mapping=attribute`), `subtotal` and `orderdate`.
+- `cs_class Customer` maps `dbo.customers`, `customerid`, `customercode`, `fullname` (through `Name`,
+  `mapping=fluent`) and `email`. It does **not** map `loyaltytier` or `createdat`.
+
+C# methods:
+- `GetOpenOrdersAsync`: `app_reads` on every `Order` column, `whole_entity`; literal comparison on `status`.
+- `FindByCodeAsync`: `app_reads` on every `dbo.customers` column, `select_star_entity`.
+- `CloseOrderAsync`: `app_writes` on `orders.status`.
+- `CountShipped`: `app_reads` on `orders.status`, with a line in the `.cs` file equal to the `WHERE` line.
+- `ProcessBatchAsync`: `app_calls_proc` from `usp_processorderbatch`, `param_bindings`
+  `{@status, @laststatus, @processedcount}`.
+- `SearchCustomersAsync`: `app_calls_proc` from `usp_searchcustomers`, `param_bindings`
+  `{@namepattern, @sortcolumn}`.
+- `GetCurrentStatusAsync`: `app_calls_proc` from `usp_getcustomerstatusreport`, plus a 0.5 `app_reads` from
+  `ocol:dbo.usp_getcustomerstatusreport.rs1.currentstatus`.
+
+Python:
+- `py_class Order` and `py_class OrderSummary` map their tables and columns.
+- `latest_status`: `app_reads` on the `Order` columns, `whole_entity`.
+- `open_orders`, `mark_shipped`, `customer_report`: embedded SQL (0.85), resolved.
+- `orders_by_status`: `app_calls_proc` from `usp_getordersbystatus` (0.85), plus a 0.5 `app_reads` from
+  `ocol:…getordersbystatus.rs1.status`.
+- `refresh_rankings`: `app_calls_proc` (0.85).
+- `search_customers`: `app_calls_proc` (1.0), `positional_args = 2`.
+
+Weights and containers:
+- `confidence_source` weights are exactly 1.0, 0.85 and 0.5 as listed.
+- `app_contains`: `OrderRepository` → its 7 methods; `order_service` → 2 classes and 7 functions.
+
+**Expected cascades.** Only app nodes are listed. The SQL part equals the existing `b2_*.json`.
+
+Event: 01_drop_loyaltytier
+
+| Hop | App node | Severity / flags |
+| --- | --- | --- |
+| 1 | `cs_method …FindByCodeAsync` | soft · `select_star_entity`, needs_review |
+
+- Forbidden: `cs_class Customer`, `GetOpenOrdersAsync`, every Python node.
+- LLM golden: `FindByCodeAsync` → FALSE_POSITIVE.
+
+Event: 03_rename_status
+
+| Hop | App node | Severity / flags |
+| --- | --- | --- |
+| 1 | `cs_class Order` | hard · `mapped_column_missing` |
+| 1 | `cs_method …GetOpenOrdersAsync` | hard · `mapped_column_missing` (whole entity + predicate) |
+| 1 | `cs_method …CloseOrderAsync`, `…CountShipped` | hard (embedded SQL names `Status`) |
+| 1 | `py_class order_service.Order`, `py_function …latest_status` | hard · `mapped_column_missing` |
+| 1 | `py_function …open_orders`, `…mark_shipped` | hard |
+| 2 | `cs_method …ProcessBatchAsync` | hard · call (`usp_processorderbatch` hard) |
+| 2 | `py_function …orders_by_status`, `…refresh_rankings` | hard · call |
+
+- Forbidden: `SearchCustomersAsync`, `FindByCodeAsync`, `GetCurrentStatusAsync`, `search_customers`,
+  `customer_report`, `py_class OrderSummary`, `cs_class Customer`.
+
+Event: 05_misc, third event (`ALTER PROCEDURE dbo.usp_SearchCustomers`, `@SortColumn` removed)
+
+| Hop | App node | Severity / flags |
+| --- | --- | --- |
+| 1 | `cs_method …SearchCustomersAsync` | hard · `signature_change` (passes `@SortColumn`) |
+| 1 | `py_function …search_customers` | hard · `param_count_mismatch` (2 positional → 1 parameter) |
+
+- No other app nodes.
+- LLM golden: `search_customers` → HARD_BREAK.
+
+Event: 06_status_to_int
+
+| Hop | App node | Severity / flags |
+| --- | --- | --- |
+| 1 | `cs_class Order` | hard · `clr_type_mismatch` (`string OrderStatus` ↔ `int`), `nullable_mismatch` |
+| 1 | `cs_method …GetOpenOrdersAsync` | hard · `clr_type_mismatch`, `literal_type_conflict` (`"Open"`) |
+| 1 | `cs_method …CountShipped` | hard · `literal_type_conflict` (the `WHERE` line) |
+| 1 | `cs_method …CloseOrderAsync` | hard · `literal_type_conflict` (`'Closed'`, write) |
+| 1 | `py_class order_service.Order`, `py_function …latest_status` | soft · `orm_type_mismatch` |
+| 1 | `py_function …open_orders`, `…mark_shipped` | hard · `literal_type_conflict` |
+| 2 | `cs_method …ProcessBatchAsync`, `py_function …refresh_rankings` | hard · call |
+| 2 | `py_function …orders_by_status` | soft · `result_set_type_change` via `rs1.status`, needs_review |
+| 2 | `py_function …customer_report`, `py_class order_service.OrderSummary` | soft · upstream data (`ordersummary.currentstatus`) |
+| 3 | `cs_method …GetCurrentStatusAsync` | soft · via affected `rs1.currentstatus` of `usp_getcustomerstatusreport` (hop 2, data), needs_review |
+
+- Forbidden: `SearchCustomersAsync`, `FindByCodeAsync`, `search_customers`, `cs_class Customer`.
+- LLM golden: `cs_class Order` → HARD_BREAK.
+
+**New `audit_cases`:**
+- `app_cs_clr_type_mismatch` (b2_06 × `cs_class Order`)
+- `app_py_signature_change` (b2_05c × `search_customers`)
+- `app_cs_select_star_fp` (b2_01 × `FindByCodeAsync`)
+
+### 10.7 `tests/test_app_code_scanner.py`
+
+- **A. TestTreeSitterContract:** the pinned grammar's node types are used for:
+  - attributes, properties and invocations
+  - object initializers and lambdas
+  - verbatim, interpolated and raw strings
+  - file-scoped namespaces
+- **B. TestCSharpMappings:**
+  - `[Table]`/`[Column]`, fluent `ToTable`/`HasColumnName` and convention mappings
+  - the `DbSet<T>` → entity map
+  - ids keep their case, overload suffixes, exact lines
+- **C. TestCSharpDataAccess:**
+  - Dapper (`DynamicParameters` and anonymous objects), `SqlCommand` + `CommandType`, `SqlParameter`
+  - `FromSqlRaw`/`FromSqlInterpolated`/`ExecuteSqlRaw`
+  - verbatim multi-line line mapping, raw `"""` strings, `+`/`const` concatenation
+  - LINQ lambda binding and the reader-accessor heuristic
+- **D. TestPythonMappings:** SQLAlchemy `Column`/`mapped_column`/`__table_args__`; Django `Meta.db_table` and
+  `db_column`; SQLModel `table=True`; a plain dataclass is **not** mapped.
+- **E. TestPythonDataAccess:**
+  - every placeholder style (`?`, `%s`, `%(n)s`, `:n`, `{expr}`) and that they produce no literal conflicts
+  - adjacent-literal concatenation and local constant propagation
+  - name-position holes → `dynamic_unresolved`
+  - ODBC `{CALL}`, `callproc` positional count, the row-accessor heuristic
+- **F. TestAppGraph:**
+  - no phantom SQL nodes; `app_*` edges only SQL → app; exact weights
+  - `app_contains` structure; excludes honoured (a `Migrations/` file is ignored)
+  - with no app files the graph is identical to today's
+- **G. TestAppCascade:**
+  - parametrized over `expected/app_b2_*.json`: hops, severities, flags, required/forbidden, `upstream_kind`
+  - SQL-node hops and severities are **identical** with and without app files, for all 9 events
+- **H. TestAppRanking:**
+  - hub(`cs_class …OrderRepository`) > each of its methods' hubs and > hub(`usp_writeauditentry`)
+  - hub(`py_module order_service`) > each of its functions' hubs
+  - `table:dbo.orders` stays the top authority
+  - the SQL-only `hits_scores.json` is unchanged
+- **I. TestAppIndexAndAudit:**
+  - Qdrant payloads and filters by `language` / `object_type`
+  - the app prompt contains the slice and facts (mapping and binding facts; no callee SQL)
+  - the slicer keeps signatures, attributes and `SqlParameter`/`execute` blocks within budget
+  - canned verdicts with `suggested_app_fix` parse; `app_fix_unparsed`
+  - the cache key changes with `audit-v2`
+
+Also, in `test_api_ui.py`:
+- mixed upload; 415 (`.js`); 400 (app-only Batch 1)
+- app counts, `languages=` search filter, app node card
+- static ids `search-languages`
+- E2E step 9: upload Batch 1 with `tests/fixtures/app/**`, then on b2_06 the Hop 1 column shows `C#` and `Py`
+  badges, and the inspector on `CountShipped` shows highlighted C# with the `WHERE` line marked
+
+### 10.8 Limitations (v1)
+- No app → SQL data paths: values written by app code are not traced into SQL readers.
+- No intra-application call graph: method → method calls are not followed.
+- No TRY/CATCH softening in application code.
+- C# generics, reflection and runtime-built SQL beyond local constant propagation become `needs_review` or are
+  missed.
+- Only tree-sitter-c-sharp and stdlib `ast` are used: no Roslyn semantic model, no type checker.
+
+---
+
+## 11. Visual blast-radius graph & vector proximity map
+
+**Constraints:**
+- Keep the zero-build vanilla UI.
+- Graph rendering uses **Cytoscape.js vendored under `static/vendor/`**, with the `cytoscape-svg` extension
+  for SVG export.
+  - Versions are pinned at M16 start, with `vendor/MANIFEST.json` `{file, version, sha256, license}` and the
+    LICENSE files.
+  - `index.html` loads `/static/vendor/cytoscape.min.js` and `/static/vendor/cytoscape-svg.js` before `app.js`.
+- **No CDN or network URL anywhere**, so offline and air-gapped use keep working.
+
+### 11.1 Graph-view payload — `GET /api/events/{id}/graph-view` (`api/graph_view.py`)
+
+`/blast-radius` stays unchanged, so the hand-authored expected-JSON tests are unaffected.
+
+**Query params:**
+- `max_hops`, `decay`, `data_paths`, as for `/blast-radius`
+- `layers=tsql,csharp,python`
+- `path_kinds=schema,data,call,app`
+- `severities=blocker,hard,soft,false_positive,pending`
+- `via=true|false` (show intermediate ocols, persisted columns and synonyms)
+
+Filters apply on the server, so the drawn graph and the **Mermaid text always match**.
+
+```jsonc
+{ "event": {…},
+  "nodes": [{ "id", "label", "layer": "mutation|tsql|csharp|python",
+              "asset_kind": "table|column|ocol|view|func|proc|trigger|constraint|synonym|cs_class|cs_method|py_module|py_class|py_function",
+              "hop": 0, "severity": "blocker|hard|soft|false_positive|pending|none", "severity_source": "llm|heuristic",
+              "is_seed": false, "is_blocker": false, "is_via": false,
+              "impact_score": 0.0, "hits_authority": 0.0, "hits_hub": 0.0, "size": 0.0,
+              "file_path": "…", "start_line": 0, "path_kind": "schema|data|call|app", "upstream_kind": null,
+              "best_path": ["column:dbo.orders.status", "…"] }],
+  "edges": [{ "id", "source", "target", "path_kind": "schema|data|call|app",
+              "edge_kind": "reads|invokes|schema_bound|computes|derives|exec_by|app_reads|app_writes|app_calls_proc|app_maps_entity|blocks",
+              "label": "o.Status → dbo.orders.status (line 58)", "weight": 1.0, "is_blocker": false }],
+  "mermaid": "flowchart LR\n…",
+  "counts": { "nodes": 0, "edges": 0, "by_layer": {}, "by_severity": {} },
+  "params": {…} }
+```
+
+**Nodes:**
+- the **seed** (the event target, hop 0, layer `mutation`)
+- **blockers** (hop 0, `is_blocker`, severity `blocker`)
+- every radius node
+- with `via=true`, the intermediate path nodes (`is_via`, in their consumer's lane)
+
+**Severity:**
+- An LLM verdict, when present, wins: `HARD_BREAK` → hard, `SOFT_IMPACT` → soft, `FALSE_POSITIVE` →
+  false_positive, `pending_ollama` → pending.
+- Otherwise the heuristic is used.
+- `severity_source` says which.
+
+**Size:**
+- entities: `hits_authority`; programs and app nodes: `impact`
+- min-max normalized to 0–1 within the view; the UI maps that to 24–64 px
+
+**Edges:**
+- the consecutive node pairs of every kept path, deduplicated
+- plus `seed → blocker` edges (`edge_kind = blocks`, `is_blocker = true`)
+- `path_kind` by graph edge kind:
+  - `reads`, `invokes`, `schema_bound`, `computes`, `references`, `produces` → schema
+  - `derives` into a persisted column, and the following read → data
+  - `exec_by` → call
+  - `app_*` → app
+
+**Labels:**
+
+| Edge | Label |
+| --- | --- |
+| reads | the alias binding from `resolved_refs`, plus the line (`o.Status → dbo.orders.status (line 58)`) |
+| call | `EXEC line 101` (call-site lines; `in TRY` when caught) |
+| data | `by usp_processorderbatch via #temporders` |
+| app | the API and file line (`SqlCommand · OrderRepository.cs:63`, `cursor.execute · order_service.py:40`) |
+| blocker | the blocker reason |
+
+**`best_path`:** the shortest path from the seed to the node, with ties broken by highest weight, for path
+highlighting.
+
+**Mermaid** (`flowchart LR`, built by `graph_view.to_mermaid`):
+- one `subgraph` per lane: `Seed`, `Hop 1`, `Hop 2`, `Hop 3+`
+- ids sanitized to `n0`, `n1`, …; labels in `"…"` with `#quot;` escaping
+- node shapes:
+
+  | Asset | Mermaid shape |
+  | --- | --- |
+  | table / column | `[("…")]` cylinder |
+  | view / func | `{"…"}` rhombus |
+  | proc / trigger | `{{"…"}}` hexagon |
+  | constraint | `>"…"]` |
+  | C# | `["C# …"]` |
+  | Python | `(("Py …"))` |
+
+- edge styles:
+
+  | Path kind | Mermaid edge | `linkStyle` |
+  | --- | --- | --- |
+  | schema | `-->` | — |
+  | data | `-.->` | `stroke-dasharray:6 4` |
+  | call | `-.->` | `stroke-dasharray:2 3` |
+  | app | `==>` | — |
+  | blocker | `--x` | — |
+
+  Edge labels are `-- "label" -->` forms, truncated to 60 characters.
+- `classDef hard`, `soft`, `fp`, `pending` and `blocker` with the UI colours, assigned with `class nX hard`.
+- More than 200 nodes: the highest-impact 200 are kept, plus a `%% truncated: N more nodes` comment.
+
+### 11.2 Vector map — `GET /api/events/{id}/vector-map?related=3&limit=150` (`vector/projection.py`)
+
+**Members:**
+- the radius nodes, the blockers and the seed's table
+- plus up to `related` nearest neighbours per member, from a cosine search in Qdrant with the member's stored
+  vector, deduplicated
+- capped at `limit` (members first, then neighbours by similarity)
+
+**Vectors:** `QdrantStore.scroll(with_vectors=True)` by point id. Chunked documents use the mean of their
+chunks, L2-normalized. Members without a vector are listed in `missing`.
+
+**Projection, numpy only:**
+- `pca_2d`:
+  - SVD of the centred, normalized matrix
+  - sign convention: each component's largest-absolute loading is positive
+  - returns `explained_variance`
+- `kmeans`:
+  - on the full normalized vectors
+  - `k = clamp(round(sqrt(n/2)), 2, 6)`
+  - k-means++ seeding, `seed = 42`, at most 100 iterations
+- Output is deterministic for the same inputs. Results are cached per `(event, index revision, params)`.
+
+**Cluster label:** the most common table among members' `reads_tables`/`writes_tables`, plus the dominant
+layer (e.g. `dbo.orders · PROC`).
+
+**Coupling:** `semantic_only = true` for a point outside the radius whose cosine similarity to its nearest
+radius member is ≥ `vector_map.coupling_threshold` (default 0.75; env `SPIRE_VECTOR_COUPLING`). It marks a
+candidate for semantic coupling without an AST edge, such as duplicated logic or SQL built at run time.
+
+```jsonc
+{ "event_id": "…",
+  "points": [{ "node_id", "label", "layer": "tsql|csharp|python", "asset_kind", "x": 0.0, "y": 0.0, "cluster": 0,
+               "in_radius": true, "hop": 1, "severity": "hard",
+               "nearest_in_radius": "proc:…", "similarity": 0.83, "semantic_only": false }],
+  "clusters": [{ "id": 0, "label": "dbo.orders · PROC", "size": 7, "centroid": [0.1, -0.2] }],
+  "explained_variance": [0.41, 0.18], "missing": ["…"], "notice": null }
+```
+
+**Degraded mode:** always 200, with `points: []` and a clear `notice`, when:
+- the index is empty or indexing was skipped
+- Qdrant is unreachable
+- fewer than 3 members have vectors (Ollama offline, so embeddings are pending)
+
+When only some vectors are missing: "N objects have no embedding yet; they appear once Ollama is back."
+
+### 11.3 UI (`static/`)
+
+The Cascade view gains sub-tabs **Cards | Graph | Vector map** (`#cascade-tabs`). Cards stays the
+keyboard-accessible equivalent.
+
+**Graph tab (`#graph-view`).**
+
+Toolbar (`#graph-toolbar`):
+- layout toggle: **Swimlane** (default) / **Radial**
+- layer chips: T-SQL / C# / Python
+- path-kind chips: schema / data / call / app
+- severity chips: Blockers / Hard break / Soft impact / False positive & pending
+- `max_hops` slider (1–6)
+- "via nodes" toggle
+- `#export-svg`, `#export-png`, `#copy-mermaid`
+
+Any filter change refetches `graph-view`.
+
+Layouts are deterministic, computed in `app.js` and applied as a Cytoscape `preset`:
+- **Swimlane.** Columns are Mutation seed | Hop 1 | Hop 2 | Hop 3+.
+  - Blockers stack under the seed, because they stop the statement itself.
+  - Within a lane, nodes are ordered by the barycenter of their parents' rows, with ties broken by impact
+    descending.
+  - Lane headers are drawn as background labels.
+- **Radial.** The seed sits at the centre, with concentric rings for Hop 1, Hop 2 and Hop 3+.
+  - Each node's angle comes from a barycentric sort on its parents' angles, so edges stay short.
+  - Ring radius grows with ring size.
+  - An optional **Relax** toggle runs Cytoscape `cose` (`randomize:false`, `animate:false`) for exploration.
+
+Node encoding:
+
+| Asset | Shape |
+| --- | --- |
+| table / column | `barrel` (cylinder) |
+| view / func | `diamond` |
+| proc / trigger | `hexagon` |
+| constraint | `tag` |
+| C# class / method | `round-rectangle`, with a "C#" badge in the label |
+| Python module / class / function | `ellipse`, with a "Py" badge |
+| seed | larger, with a thick accent border |
+
+- **Colours:**
+  - red: blocker or hard (blockers get a double border)
+  - amber: soft
+  - slate: false positive or pending
+  - read from the CSS custom properties and re-read on theme toggle
+- **Size:** `size` maps to 24–64 px.
+
+Edge encoding:
+
+| Path kind | Style |
+| --- | --- |
+| schema | solid |
+| data | dashed, with an animated `line-dash-offset` (static under `prefers-reduced-motion`) |
+| call | dotted |
+| app | bold double: width 5, with a background-coloured centre `line-outline` |
+| blocker | red, with an `x` target arrow |
+
+Edges have arrows. Labels show on hover and on highlighted paths.
+
+**Inspector sync.**
+- Clicking a radius node calls the existing `openInspector(node)`.
+- Clicking the seed, a blocker or a via node opens its Explore card.
+- The clicked node's `best_path` nodes and edges get class `on-path`, with their labels shown. Everything else
+  dims.
+- Esc or a background click clears the highlight.
+- Selecting a card in the Cards tab highlights the same path when the Graph tab is opened.
+
+**Export.**
+- `cy.svg({full: true, bg})` → `spire-<event>-blast-radius.svg`
+- `cy.png({full: true, scale: 2, bg})` → `.png`
+- **Copy Mermaid** copies the server's `mermaid` string.
+
+**Accessibility.** The canvas container has an `aria-label` and a live text summary ("23 nodes · 2 blockers ·
+9 hard · 4 C# · 6 Python"). The toolbar uses real buttons and inputs.
+
+**Test hook:** `window.__spire = { graph: cy, vectorMap: cy2 }`.
+
+**Vector map tab (`#vector-map`).**
+- A second Cytoscape instance with `preset` positions from (x, y), scaled to the panel.
+- Same shapes by asset kind; **colour by layer** (T-SQL, C#, Python).
+- Halo (`underlay`) on `in_radius` points; a dashed outline on `semantic_only` points.
+- A legend lists the clusters, and clicking a cluster dims the others.
+- Hovering shows the label, layer, cluster and the similarity to the nearest radius member.
+- Clicking opens the inspector (radius members) or the Explore card (others).
+- The `notice` shows as a banner.
+
+### 11.4 Tests
+
+**`test_api_ui.py` group D, TestGraphView** (fake services; Batch 1 = SQL + `tests/fixtures/app/**`; full
+migration):
+- **b2_06 payload:**
+  - layers ⊇ {mutation, tsql, csharp, python}
+  - every edge endpoint is a node
+  - node fields complete (`id`, `label`, `layer`, `asset_kind`, `hop`, `severity`, `impact_score`,
+    `hits_authority`, `hits_hub`, `file_path`, `start_line`)
+  - 2 blocker edges
+  - hops equal `/blast-radius`
+- **Path kinds:**
+  - `usp_processorderbatch → usp_runnightlybatch` is `call`
+  - `ordersummary.currentstatus → usp_getcustomerstatusreport` is `data`
+  - the edge into `usp_refreshstatusranking` is labelled with the `o.Status` binding
+  - `→ cs_method …CountShipped` is `app`, labelled with `OrderRepository.cs:`
+  - `→ py_function …mark_shipped` is `app`
+- **Filters:**
+  - `layers=csharp` keeps only the seed, blockers and C# nodes
+  - `severities=hard` keeps only hard nodes, the seed and blockers
+  - `path_kinds=app` keeps only app edges
+  - the Mermaid text shrinks accordingly
+- **`best_path`:** starts at the seed and ends at the node; each step is an edge in the payload.
+- **Mermaid validity** (structural check of the emitted subset):
+  - the first line is `flowchart LR`
+  - balanced `subgraph`/`end`
+  - every link endpoint declared
+  - ids match `n\d+`
+  - no unescaped `"` inside labels
+  - `linkStyle` indexes within the link count
+  - every `class` assignment refers to a `classDef`
+- **Optional:** with the `mermaid` marker, `mmdc` renders the string without error.
+
+**Group E, TestVectorMap:**
+- In-memory Qdrant and hash embedder:
+  - keys and shapes
+  - every radius member is present with `in_radius`
+  - coordinates are identical across two calls
+  - clusters ≥ 2 with labels
+  - `nearest_in_radius` refers to a radius member
+- Ollama-offline ingest (embeddings pending): `points == []` with a notice.
+- Index cleared: a notice.
+- Unit tests of `pca_2d` / `kmeans` on synthetic two-blob vectors:
+  - the blobs separate on PC1 into 2 clusters
+  - the sign convention holds
+  - deterministic
+
+**Group B additions (static):**
+- Every `static/vendor/` file is listed in `MANIFEST.json`, its sha256 matches, and its LICENSE file exists.
+- `index.html` loads scripts only from `/static/`.
+- **No network URLs** in any static or vendor file. Forbidden:
+  - `//cdn`
+  - `src="http`, `href="http`
+  - `fetch("http` / `fetch('http`
+  - `import … from "http`
+  - `url(http`
+
+  XML namespace strings (`http://www.w3.org/…`) and LICENSE text are allowed.
+- New landmark ids: `cascade-tabs`, `graph-view`, `graph-toolbar`, `vector-map`, `export-svg`, `export-png`,
+  `copy-mermaid`, `search-languages`.
+
+**Group C, Playwright E2E** (continues after step 9, b2_06 with app fixtures):
+- **Step 10, Graph tab:**
+  - `window.__spire.graph.nodes()` has layers `tsql`, `csharp` and `python`
+  - turning off the C# chip removes every `cs_*` node
+  - Hard alone leaves only red nodes, plus the seed and blockers
+  - clicking `cs_method …CountShipped` opens the inspector on it and marks its `best_path` as `on-path`
+  - Radial puts the seed at the centre
+  - Export SVG downloads a file starting with `<svg`; Export PNG downloads one with a PNG signature
+  - Copy Mermaid puts text starting with `flowchart LR` on the clipboard
+- **Step 11, Vector map tab:**
+  - points render
+  - halos count = radius members present
+  - clicking a radius point opens the inspector
+
+### 11.5 Manual checklist additions (§8.4)
+- With real services:
+  - Swimlane and Radial readability on b2_06 with the app fixtures
+  - dark-theme colours
+  - SVG and PNG exports open correctly
+  - the Mermaid text renders in a GitHub PR preview
+- On the vector map, check whether `semantic_only` points are plausible couplings with the real embeddings.
