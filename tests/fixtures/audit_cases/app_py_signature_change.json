@@ -1,0 +1,17 @@
+{
+  "event_file": "05_misc.sql",
+  "event_index": 2,
+  "candidate_node": "py_function:order_service.search_customers",
+  "expected_severity": "HARD_BREAK",
+  "expected_line_contains": "callproc",
+  "source_file": "python/order_service.py",
+  "app": true,
+  "canned_response": {
+    "severity": "HARD_BREAK",
+    "confidence": 0.9,
+    "affected_lines": [69],
+    "reason": "callproc passes two positional arguments, but dbo.usp_SearchCustomers now declares only @NamePattern. SQL Server rejects the call with too many arguments.",
+    "suggested_tsql_fix": null,
+    "suggested_app_fix": "cur.callproc(\"dbo.usp_SearchCustomers\", (pattern,))"
+  }
+}

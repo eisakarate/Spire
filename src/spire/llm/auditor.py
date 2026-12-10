@@ -20,6 +20,10 @@ other HTTP errors                                  ``failed{kind: http, status}`
 Events go to ``emit(name, data)``: ``audit_started``, ``severity`` (as soon as the streamed JSON has it),
 ``reason_delta``, then ``verdict`` (the record) or ``audit_error``.
 
+Application candidates (C# / Python, §10.5) are sliced with ``slice_app`` (a class or module also gets its
+members' statements), prompted with the app template, and their ``suggested_app_fix`` is syntax-checked in
+their language.
+
 Cache key = sha256 of (event id, node id, model, model digest, ``PROMPT_VERSION``, options hash, sha of the
 prompt). A cache hit returns a copy with ``cached: true`` and no HTTP call.
 """
@@ -47,7 +51,7 @@ from spire.llm.ollama_client import (
 )
 from spire.llm.prompts import PROMPT_VERSION, AuditPrompt, build_prompt
 from spire.llm.schema import AuditRecord, VerdictError, parse_verdict
-from spire.llm.slicer import SliceResult, number_lines, slice_program
+from spire.llm.slicer import SliceResult, number_lines, slice_app, slice_program
 from spire.llm.stream_extract import StreamExtractor
 
 Emit = Callable[[str, dict[str, Any]], Awaitable[None] | None]
@@ -76,6 +80,7 @@ class AuditRequest:
     heuristic_severity: str
     cache_key: str
     budget_tokens: int
+    language: str | None = None             # csharp | python for application candidates
 
     @property
     def messages(self) -> list[dict[str, str]]:
@@ -112,6 +117,22 @@ class Auditor:
         priority = {n for k in ("literal_type_conflict", "positional_count_mismatch", "param_type_conflict")
                     for n in br.node(node_id).evidence.get(k, ())}
         cpt = self.calibrator.chars_per_token
+        app = getattr(self.model, "app", None)
+        if app and node_id in app.nodes:
+            a = app.nodes[node_id]
+            imp = br.node(node_id)
+            statements = list(a.statements)
+            for child in app.children(node_id):
+                statements += app.nodes[child].statements
+            targets |= {n for p in imp.paths for n in p.nodes if n != node_id}
+            priority |= {n for k in ("signature_change", "param_count_mismatch", "mapped_column_missing",
+                                     "clr_type_mismatch", "orm_type_mismatch", "output_column_removed",
+                                     "missing_required_column", "null_write_risk")
+                         for n in imp.evidence.get(k, ())}
+            res = slice_app(a, targets, budget_tokens=budget, context_lines=self.settings.budget.context_lines,
+                            chars_per_token=cpt, priority_lines=priority,
+                            target_label=ev.target.split(":", 1)[1], force=force, statements=statements)
+            return res, (a.start_line, a.end_line)
         if short in self.model.catalog.programs:
             info = self.model.catalog.programs[short]
             res = slice_program(self.model, node_id, targets, budget_tokens=budget,
@@ -136,7 +157,8 @@ class Auditor:
         cand, rng = self._candidate(br, node_id, budget)
         prompt = build_prompt(self.sg, self.model, br, node_id, cand, chars_per_token=self.calibrator.chars_per_token)
         return AuditRequest(br.event.id, node_id, prompt, rng, br.node(node_id).severity,
-                            self.cache_key(br.event.id, node_id, prompt), budget)
+                            self.cache_key(br.event.id, node_id, prompt), budget,
+                            self.sg.node(node_id).get("language"))
 
     def _record(self, req: AuditRequest, status: str, **kw: Any) -> AuditRecord:
         return AuditRecord(event_id=req.event_id, node_id=req.node_id, status=status,  # type: ignore[arg-type]
@@ -237,14 +259,15 @@ class Auditor:
                 prompt = build_prompt(self.sg, self.model, br, req.node_id, cand,
                                       chars_per_token=self.calibrator.chars_per_token)
                 req = AuditRequest(req.event_id, req.node_id, prompt, req.line_range, req.heuristic_severity,
-                                   req.cache_key, int(req.budget_tokens * OVERFLOW_SHRINK))
+                                   req.cache_key, int(req.budget_tokens * OVERFLOW_SHRINK), req.language)
                 continue
             truncated = final.get("done_reason") == "length"
             try:
                 if truncated:
                     raise VerdictError("generation hit num_predict")
                 cap = TRUNCATED_CONFIDENCE if req.candidate.truncated else 1.0
-                verdict, w, fl = parse_verdict(ex.text, line_range=req.line_range, max_confidence=cap)
+                verdict, w, fl = parse_verdict(ex.text, line_range=req.line_range, max_confidence=cap,
+                                               language=req.language)
             except VerdictError as e:
                 if not format_retried:
                     format_retried = True

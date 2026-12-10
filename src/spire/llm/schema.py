@@ -8,7 +8,10 @@ Property order is emit order: ``severity`` first so the UI badge can be shown af
 
 - ``confidence`` outside [0, 1] is **clamped** (with a warning), not rejected;
 - ``affected_lines`` outside the candidate's line range are dropped (with a warning);
-- ``suggested_tsql_fix`` that sqlglot cannot parse is kept and flagged ``fix_unparsed``.
+- ``suggested_tsql_fix`` that sqlglot cannot parse is kept and flagged ``fix_unparsed``;
+- ``suggested_app_fix`` (application candidates, §10.5) is checked with tree-sitter-c-sharp (no ``ERROR``
+  node; tried as written, as class members, then as method statements) or ``ast.parse``; a fix that does not
+  parse is kept and flagged ``app_fix_unparsed``. On a SQL candidate it is dropped with a warning.
 
 Anything else (invalid JSON, an extra key, an unknown severity, a missing ``reason``) raises
 ``VerdictError``: the auditor retries once and then records ``unparsed``.
@@ -36,6 +39,7 @@ class AuditVerdict(BaseModel):
     affected_lines: list[int] = Field(default_factory=list, max_length=50)
     reason: str = Field(min_length=1, max_length=2000)
     suggested_tsql_fix: str | None = None
+    suggested_app_fix: str | None = None
 
 
 def audit_format() -> dict[str, Any]:
@@ -60,9 +64,50 @@ def _fix_parses(fix: str) -> bool:
     return any(s is not None for s in stmts)
 
 
+def _strip_fence(fix: str) -> str:
+    lines = fix.strip().split("\n")
+    if lines and lines[0].startswith("```"):
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+    return "\n".join(lines)
+
+
+def _csharp_parses(fix: str) -> bool:
+    from spire.code.csharp_scanner import parser
+
+    def ok(text: str) -> bool:
+        root = parser().parse(text.encode("utf-8")).root_node
+        return not root.has_error
+
+    return ok(fix) or ok(f"class __Fix {{\n{fix}\n}}") or ok(f"class __Fix {{ void __M() {{\n{fix}\n}} }}")
+
+
+def _python_parses(fix: str) -> bool:
+    import ast
+    import textwrap
+
+    try:
+        ast.parse(textwrap.dedent(fix))
+        return True
+    except SyntaxError:
+        return False
+
+
+def app_fix_parses(fix: str, language: str) -> bool:
+    fix = _strip_fence(fix)
+    if language == "csharp":
+        return _csharp_parses(fix)
+    if language == "python":
+        return _python_parses(fix)
+    return True
+
+
 def parse_verdict(text: str | dict[str, Any], *, line_range: tuple[int, int] | None = None,
-                  max_confidence: float = 1.0) -> tuple[AuditVerdict, list[str], list[str]]:
-    """Validate a model answer. Returns ``(verdict, warnings, flags)``; raises ``VerdictError``."""
+                  max_confidence: float = 1.0, language: str | None = None,
+                  ) -> tuple[AuditVerdict, list[str], list[str]]:
+    """Validate a model answer. Returns ``(verdict, warnings, flags)``; raises ``VerdictError``.
+    ``language``: ``csharp`` / ``python`` for an application candidate, None (or ``sql``) otherwise."""
     warnings: list[str] = []
     flags: list[str] = []
     if isinstance(text, str):
@@ -93,6 +138,13 @@ def parse_verdict(text: str | dict[str, Any], *, line_range: tuple[int, int] | N
         warnings.append(f"confidence capped at {max_confidence} (context truncated)")
     if v.suggested_tsql_fix and v.suggested_tsql_fix.strip() and not _fix_parses(v.suggested_tsql_fix):
         flags.append("fix_unparsed")
+    app_fix = (v.suggested_app_fix or "").strip()
+    if app_fix and language in ("csharp", "python"):
+        if not app_fix_parses(app_fix, language):
+            flags.append("app_fix_unparsed")
+    elif app_fix:
+        warnings.append("suggested_app_fix dropped: the candidate is a database object")
+        v = v.model_copy(update={"suggested_app_fix": None})
     return v, warnings, flags
 
 
@@ -132,5 +184,5 @@ class AuditRecord(BaseModel):
         return HEURISTIC_TO_SEVERITY.get(self.heuristic_severity, "SOFT_IMPACT")
 
 
-__all__ = ["AuditRecord", "AuditVerdict", "HEURISTIC_TO_SEVERITY", "Severity", "VerdictError", "audit_format",
-           "parse_verdict"]
+__all__ = ["AuditRecord", "AuditVerdict", "HEURISTIC_TO_SEVERITY", "Severity", "VerdictError", "app_fix_parses",
+           "audit_format", "parse_verdict"]

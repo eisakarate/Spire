@@ -269,7 +269,8 @@ class _Builder:
         for n in sorted(app.nodes.values(), key=lambda n: n.id):
             self.sg.add_node(n.id, n.kind, name=n.name, schema=None, language=n.language, file_path=n.file_path,
                              source_file=n.file_path, start_line=n.start_line, end_line=n.end_line,
-                             signature=n.signature, parent=n.parent, framework_tags=set(n.framework_tags),
+                             signature=n.signature, definition=n.definition, parent=n.parent,
+                             framework_tags=set(n.framework_tags),
                              class_role=n.class_role, app_flags=set(n.flags),
                              unresolved_refs=list(n.unresolved_refs),
                              needs_review=bool(n.flags & {"needs_review", "dynamic_unresolved"}))

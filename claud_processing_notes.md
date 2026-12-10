@@ -12,6 +12,43 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-09 **M13 done.** Qdrant indexing and cross-language LLM audit for app code (PLAN.md §4.5,
+  §10.5). 719 tests pass (16 more). Live: the 3 app `audit_cases` pass (majority of 3). The 6 SQL cases are
+  unchanged under `audit-v2` (5 pass, `fp_dynamic_search` still xfails). Qdrant integration: 4 pass.
+  - **Qdrant.**
+    - App points use the `CS_CLASS`, `CS_METHOD`, `PY_MODULE`, `PY_CLASS` and `PY_FUNC` object types.
+      `object_name` is the qualified name with its case kept.
+    - `reads_*`, `writes_*` and `calls_procs` come from the `app_*` edges. `orm_framework` holds every
+      framework tag (Dapper and pyodbc included), so it can be filtered on.
+    - Every point now has `language`. `SearchFilters.languages` validates against `sql`/`csharp`/`python`.
+    - `exact()` matches app ids case-sensitively and accepts names that `parse_object_name` rejects (more
+      than 4 parts).
+    - In-memory Qdrant does not report payload indexes, so the test checks `KEYWORD_FIELDS` instead.
+  - **Slicer.**
+    - `slice_app` works on the scanner's `CodeStatement` spans. A class or module passes its members'
+      statements in (the class itself has none).
+    - A kept attribute or decorator line pulls in the declaration it decorates: the `[Column]` mapping
+      statement covers only the attribute line.
+    - Data-access lines are matched by regex, skipping comment lines.
+    - As in the SQL slicer, the header and signatures are always kept, so a very small budget can still be
+      exceeded.
+  - **Prompt.**
+    - `build_prompt` sends app nodes to `build_app_prompt`. Its candidate line
+      `Candidate C# METHOD <qualified name> (` still matches `FakeOllama`'s name regex.
+    - The SQL system prompt gains `suggested_app_fix: null`. Since `PROMPT_VERSION` is now `audit-v2`, every
+      cache key changes.
+  - **Live tuning (qwen3:8b, `app_cs_select_star_fp`).**
+    - With only "Customer does not map loyaltytier", the model invented a mapped property and answered
+      HARD_BREAK 3/3.
+    - Listing what the entity does map, plus a rule ("a column that only arrives through SELECT * into an
+      entity without that property → FALSE_POSITIVE"), moved it to SOFT_IMPACT 3/3: it deferred to the soft
+      heuristic.
+    - Adding "even when the static heuristic flagged it for review" gave FALSE_POSITIVE.
+  - **Verdict.**
+    - `suggested_app_fix` is checked with tree-sitter: as written, then wrapped as class members, then as
+      method statements.
+    - Python fixes are checked with `ast.parse` after dedenting. Code fences are stripped first.
+    - On a SQL candidate the app fix is dropped with a warning. Answers without the field still validate.
 - 2026-12-09 **M12 done.** App graph, cascade and HITS (PLAN.md §10.4, §4.3). 703 tests pass (19 more).
   - **Graph.**
     - The app kinds join the `program` partition. `app_*` edges point SQL → app with `confidence_source`

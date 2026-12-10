@@ -63,7 +63,7 @@ class FakeOllama:
             line = int(m.group(1)) if m else 1
         return json.dumps({"severity": sev, "confidence": 0.7, "affected_lines": [line],
                            "reason": f"Fake verdict for {name or 'the candidate'} following the static heuristic.",
-                           "suggested_tsql_fix": None})
+                           "suggested_tsql_fix": None, "suggested_app_fix": None})
 
     async def _chat_body(self, body: dict[str, Any]) -> bytes:
         text = self._answer(body)

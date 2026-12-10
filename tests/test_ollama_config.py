@@ -171,7 +171,8 @@ class TestPayloads:
     def test_format_is_audit_verdict_schema_in_emit_order(self):
         f = payloads.build_chat_payload(settings().ollama, "m", [])["format"]
         assert f == audit_format()
-        assert list(f["properties"]) == ["severity", "confidence", "affected_lines", "reason", "suggested_tsql_fix"]
+        assert list(f["properties"]) == ["severity", "confidence", "affected_lines", "reason", "suggested_tsql_fix",
+                                         "suggested_app_fix"]
         assert f["required"] == list(f["properties"])
         assert f["additionalProperties"] is False
         assert f["properties"]["severity"]["enum"] == ["HARD_BREAK", "SOFT_IMPACT", "FALSE_POSITIVE"]
@@ -489,7 +490,7 @@ class TestAuditFailures:
         assert set(names[2:-1]) == {"reason_delta"}
         assert "".join(d["text"] for n, d in events if n == "reason_delta") == VALID["reason"]
         assert rec.status == "done" and rec.source == "llm" and rec.verdict.severity == "HARD_BREAK"
-        assert rec.verdict.affected_lines == [72] and rec.model == "qwen3:8b" and rec.prompt_version == "audit-v1"
+        assert rec.verdict.affected_lines == [72] and rec.model == "qwen3:8b" and rec.prompt_version == "audit-v2"
         assert rec.prompt_eval_count and rec.load_ms == 5 and rec.eval_ms == 60
 
     @pytest.mark.parametrize("bad", ['{"severity": "MAYBE", "confidence": 0.5, "affected_lines": [], "reason": "x",'

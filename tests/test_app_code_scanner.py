@@ -1,7 +1,6 @@
-"""Application code (PLAN.md §10): scanners (M11, groups A–E of §10.7, plus discovery and settings) and the
-app graph, cascade and ranking (M12, groups F–H).
-
-Group I (index / audit) arrives with M13.
+"""Application code (PLAN.md §10): scanners (M11, groups A–E of §10.7, plus discovery and settings), the
+app graph, cascade and ranking (M12, groups F–H), and the Qdrant index and LLM audit of app candidates
+(M13, group I: fake Ollama; the three app ``audit_cases`` also run ``live``).
 """
 
 from __future__ import annotations
@@ -968,3 +967,256 @@ class TestCliAppNodes:
         assert "21 app objects (2 files)" in out
         assert "C# SpireSales.Data.OrderRepository.SearchCustomersAsync (app via call)  signature_change" in out
         assert "Py order_service.search_customers" in out and "param_count_mismatch" in out
+
+
+
+# ------------------------------------------------------------------------------------------------ I (M13)
+import httpx  # noqa: E402
+
+from spire.config import load_settings as _load_settings  # noqa: E402
+from spire.llm.auditor import Auditor  # noqa: E402
+from spire.llm.fake import FakeOllama  # noqa: E402
+from spire.llm.ollama_client import OllamaClient  # noqa: E402
+from spire.llm.prompts import PROMPT_VERSION  # noqa: E402
+from spire.llm.schema import app_fix_parses, audit_format, parse_verdict  # noqa: E402
+from spire.llm.slicer import slice_app  # noqa: E402
+from spire.vector import HashEmbedder, QdrantStore, SearchFilters, build_documents  # noqa: E402
+from spire.vector.qdrant_store import KEYWORD_FIELDS  # noqa: E402
+
+APP_CASES = ["app_cs_clr_type_mismatch", "app_py_signature_change", "app_cs_select_star_fp"]
+APP_SRC = {"csharp/OrderRepository.cs": (APP / "csharp" / "OrderRepository.cs").read_text(encoding="utf-8").split("\n"),
+           "python/order_service.py": (APP / "python" / "order_service.py").read_text(encoding="utf-8").split("\n")}
+
+
+def _ollama():
+    return _load_settings(env={}, dotenv_path=None, yaml_path=None).ollama
+
+
+@pytest.fixture(scope="module")
+def app_store(app_graph, app_model):
+    import asyncio
+
+    store = QdrantStore.in_memory(dim=64)
+    asyncio.run(store.index_graph(app_graph, app_model, HashEmbedder(64)))
+    return store
+
+
+class TestAppIndexAndAudit:
+    # --- Qdrant ---------------------------------------------------------------------------------------
+    def test_app_documents(self, app_graph, app_model):
+        docs = {d.node_id: d for d in build_documents(app_graph, app_model)}
+        cs = docs[REPO + "CountShipped"].payload
+        assert cs["object_type"] == "CS_METHOD" and cs["language"] == "csharp"
+        assert cs["object_name"] == "SpireSales.Data.OrderRepository.CountShipped"
+        assert cs["reads_tables"] == ["dbo.orders"] and "dbo.orders.status" in cs["reads_columns"]
+        assert cs["orm_framework"] == ["ado_net"] and cs["parent"] == "cs_class:SpireSales.Data.OrderRepository"
+        assert "SqlCommand" in docs[REPO + "CountShipped"].definition
+        pb = docs[REPO + "ProcessBatchAsync"].payload
+        assert pb["calls_procs"] == ["dbo.usp_processorderbatch"]
+        close = docs[REPO + "CloseOrderAsync"].payload
+        assert close["writes_columns"] == ["dbo.orders.status"] and close["writes_tables"] == ["dbo.orders"]
+        assert docs["py_class:order_service.Order"].payload["object_type"] == "PY_CLASS"
+        assert docs[SVC + "search_customers"].payload["object_type"] == "PY_FUNC"
+        assert docs["py_module:order_service"].payload["object_type"] == "PY_MODULE"
+        assert docs["cs_class:SpireSales.Data.Order"].payload["object_type"] == "CS_CLASS"
+        assert docs["proc:dbo.usp_processorderbatch"].payload["language"] == "sql"
+        assert "language: csharp" in docs[REPO + "CountShipped"].embed_header()
+        assert len([d for d in docs if is_app(d)]) == 21
+
+    async def test_filters_by_language_and_type(self, app_store, app_graph):
+        cs = {n for n in app_graph.g.nodes if n.startswith(("cs_class:", "cs_method:"))}
+        assert set(app_store.find(SearchFilters(languages=["csharp"]))) == cs
+        py = set(app_store.find(SearchFilters(languages=["python"])))
+        assert py == {n for n in app_graph.g.nodes if n.startswith("py_")}
+        assert set(app_store.find(SearchFilters(types=["CS_METHOD"]))) == {n for n in cs if n.startswith("cs_method:")}
+        sql = set(app_store.find(SearchFilters(languages=["sql"])))
+        assert "proc:dbo.usp_processorderbatch" in sql and not any(is_app(n) for n in sql)
+        orm = set(app_store.find(SearchFilters(fields={"orm_framework": "sqlalchemy"})))
+        assert "py_class:order_service.Order" in orm and SVC + "latest_status" in orm
+        readers = set(app_store.find(SearchFilters(languages=["csharp", "python"],
+                                                    fields={"reads_columns": "dbo.orders.status"})))
+        assert {REPO + "CountShipped", SVC + "open_orders", "cs_class:SpireSales.Data.Order"} <= readers
+        with pytest.raises(ValueError):
+            SearchFilters(languages=["java"]).conditions()
+        assert {"language", "orm_framework", "parent"} <= set(KEYWORD_FIELDS)    # keyword payload indexes
+
+    async def test_exact_search_on_app_names(self, app_store):
+        by_name = await app_store.search("SpireSales.Data.OrderRepository.CountShipped", mode="exact")
+        assert by_name.ids() == [REPO + "CountShipped"]
+        by_id = await app_store.search(SVC + "open_orders", mode="exact")
+        assert by_id.ids() == [SVC + "open_orders"]
+        sql = await app_store.search("[dbo].[usp_ProcessOrderBatch]", mode="exact")
+        assert sql.ids() == ["proc:dbo.usp_processorderbatch"]
+
+    async def test_semantic_search_reaches_app_code(self, app_store):
+        res = await app_store.search("callproc usp_SearchCustomers", mode="semantic", embedder=HashEmbedder(64),
+                                     filters=SearchFilters(languages=["python"]), limit=3)
+        assert res.ids()[0] == SVC + "search_customers"
+
+    # --- slicer ---------------------------------------------------------------------------------------
+    def test_slicer_keeps_signatures_attributes_and_data_access(self, app_model):
+        app = app_model.app
+        repo = app.nodes["cs_class:SpireSales.Data.OrderRepository"]
+        sts = [st for c in app.children(repo.id) for st in app.nodes[c].statements]
+        res = slice_app(repo, {"column:dbo.orders.status"}, budget_tokens=1100, context_lines=1, force=True,
+                        statements=sts, target_label="dbo.orders.status")
+        kept = {n for a, b in res.kept for n in range(a, b + 1)}
+        assert res.sliced and not res.truncated and res.tokens <= 1100
+        assert {40, 52, 64, 76, 88, 97} <= kept                 # class + method signatures
+        assert {53, 61, 70} <= kept                             # statements reaching dbo.orders.status
+        assert {80, 81, 82, 83, 104} <= kept                    # DynamicParameters.Add / SqlParameter lines
+        assert "// … lines" in res.text and "omitted (none reference dbo.orders.status)" in res.text
+        order = app.nodes["cs_class:SpireSales.Data.Order"]
+        res = slice_app(order, {"column:dbo.orders.status"}, budget_tokens=120, context_lines=0, force=True)
+        kept = {n for a, b in res.kept for n in range(a, b + 1)}
+        assert {9, 10, 14, 15} <= kept                          # [Table], class line, [Column] + property
+        mod = app.nodes["py_module:order_service"]
+        sts = [st for c in app.children(mod.id) for st in app.nodes[c].statements]
+        res = slice_app(mod, {"proc:dbo.usp_searchcustomers"}, budget_tokens=700, context_lines=0, force=True,
+                        statements=sts)
+        kept = {n for a, b in res.kept for n in range(a, b + 1)}
+        assert {4, 5, 6, 7, 67, 69} <= kept and "# … lines" in res.text and res.tokens <= 700
+        small = slice_app(app.nodes[SVC + "search_customers"], set())
+        assert not small.sliced and small.kept == [(67, 70)]
+
+    def test_slicer_truncates_to_budget(self, app_model):
+        repo = app_model.app.nodes["cs_class:SpireSales.Data.OrderRepository"]
+        sts = [st for c in app_model.app.children(repo.id) for st in app_model.app.nodes[c].statements]
+        res = slice_app(repo, {"column:dbo.orders.status"}, budget_tokens=450, context_lines=15, force=True,
+                        statements=sts, priority_lines={70})
+        kept = {n for a, b in res.kept for n in range(a, b + 1)}
+        assert res.truncated and res.ladder[-1] == "truncated target statements" and res.tokens <= 450
+        assert {67, 68, 69, 70} <= kept and 61 not in kept      # the priority statement (CountShipped) first
+
+    # --- prompts --------------------------------------------------------------------------------------
+    def test_app_prompt_mapping_facts(self, app_graph, app_model, app_blast):
+        req = Auditor(_ollama(), None, app_graph, app_model).prepare(app_blast("06_status_to_int.sql"),
+                                                                     "cs_class:SpireSales.Data.Order")
+        p = req.prompt
+        assert req.language == "csharp" and req.line_range == (9, 18)
+        assert "C#/.NET engineer" in p.system and "suggested_app_fix: a minimal C# change" in p.system
+        assert "Candidate C# CLASS SpireSales.Data.Order (csharp/OrderRepository.cs, lines 9–18)" in p.user
+        assert "```csharp" in p.user and "   15:     public string OrderStatus" in p.user
+        assert any("property OrderStatus (string, not nullable) ↔ dbo.orders.status; the column becomes int NULL"
+                   in f for f in p.facts)
+        assert "Batch 1 definition of dbo.orders" in p.user
+
+    def test_app_prompt_binding_facts(self, app_graph, app_model, app_blast):
+        req = Auditor(_ollama(), None, app_graph, app_model).prepare(app_blast("05_misc.sql", 2),
+                                                                     SVC + "search_customers")
+        facts = "\n".join(req.prompt.facts)
+        assert req.language == "python" and "```python" in req.prompt.user and "Python engineer" in req.prompt.system
+        assert "passes 2 positional arguments" in facts
+        assert "after: @namepattern nvarchar(100) (removed: @sortcolumn)" in facts
+        assert "param_count_mismatch at line 69" in facts
+
+    def test_app_prompt_has_no_callee_sql(self, app_graph, app_model, app_blast):
+        req = Auditor(_ollama(), None, app_graph, app_model).prepare(app_blast("06_status_to_int.sql"),
+                                                                     REPO + "ProcessBatchAsync")
+        user = req.prompt.user
+        assert "Calls dbo.usp_processorderbatch (ExecuteAsync, line 83; predicted hard after the migration)" in user
+        assert "CREATE PROC" not in user.upper().replace("PROCEDURE", "PROC") and "#temporders" not in user.lower()
+        assert "p.Add(\"@Status\", status);" in user
+
+    def test_app_prompt_embedded_sql_and_heuristic_note(self, app_graph, app_model, app_blast):
+        a = Auditor(_ollama(), None, app_graph, app_model)
+        fp = a.prepare(app_blast("01_drop_loyaltytier.sql"), REPO + "FindByCodeAsync").prompt.facts
+        assert any("SELECT * is materialized into entity Customer. Customer maps only CustomerCode, CustomerId, "
+                   "Email, Name → fullname; it has no property for dbo.customers.loyaltytier" in f for f in fp)
+        assert any(f.startswith("Embedded SQL (FromSqlInterpolated, line 57): `SELECT * FROM dbo.Customers WHERE "
+                                "CustomerCode = @__p0`") for f in fp)
+        weak = a.prepare(app_blast("06_status_to_int.sql"), SVC + "orders_by_status").prompt.facts
+        assert any("name-based heuristic" in f for f in weak)
+        assert any("reads result column status of dbo.usp_getordersbystatus (accessor `Status`), which now carries "
+                   "int values" in f for f in weak)
+
+    def test_sql_prompt_unchanged_shape(self, app_graph, app_model, app_blast):
+        req = Auditor(_ollama(), None, app_graph, app_model).prepare(app_blast("06_status_to_int.sql"),
+                                                                     "proc:dbo.usp_refreshstatusranking")
+        assert req.language is None and "```sql" in req.prompt.user and "suggested_app_fix: null" in req.prompt.system
+
+    # --- verdicts and cache ---------------------------------------------------------------------------
+    def test_verdict_schema_and_app_fix_checks(self):
+        assert "suggested_app_fix" in audit_format()["required"]
+        base = {"severity": "HARD_BREAK", "confidence": 0.9, "affected_lines": [69], "reason": "r",
+                "suggested_tsql_fix": None}
+        v, w, fl = parse_verdict({**base, "suggested_app_fix": "cur.callproc('dbo.x', (a,))"}, language="python")
+        assert v.suggested_app_fix and fl == [] and w == []
+        _, _, fl = parse_verdict({**base, "suggested_app_fix": "cur.callproc(('dbo.x'"}, language="python")
+        assert fl == ["app_fix_unparsed"]
+        _, _, fl = parse_verdict({**base, "suggested_app_fix": "public int? OrderStatus { get; set; }"},
+                                 language="csharp")
+        assert fl == []
+        _, _, fl = parse_verdict({**base, "suggested_app_fix": "```csharp\nvar n = (int)cmd.ExecuteScalar();\n```"},
+                                 language="csharp")
+        assert fl == []
+        _, _, fl = parse_verdict({**base, "suggested_app_fix": "public int? OrderStatus { get; set"}, language="csharp")
+        assert fl == ["app_fix_unparsed"]
+        v, w, fl = parse_verdict({**base, "suggested_app_fix": "x = 1"})       # SQL candidate
+        assert v.suggested_app_fix is None and any("dropped" in x for x in w)
+        v, _, _ = parse_verdict(base)                                           # older answers stay valid
+        assert v.suggested_app_fix is None
+        assert app_fix_parses("def f():\n    return 1", "python") and not app_fix_parses("def f(:", "python")
+
+    def test_cache_key_and_prompt_version(self, app_graph, app_model, app_blast, monkeypatch):
+        import spire.llm.auditor as auditor_mod
+
+        assert PROMPT_VERSION == "audit-v2"
+        br = app_blast("06_status_to_int.sql")
+        node = REPO + "CountShipped"
+        key = Auditor(_ollama(), None, app_graph, app_model).prepare(br, node).cache_key
+        assert key == Auditor(_ollama(), None, app_graph, app_model).prepare(br, node).cache_key
+        monkeypatch.setattr(auditor_mod, "PROMPT_VERSION", "audit-v1")
+        assert key != Auditor(_ollama(), None, app_graph, app_model).prepare(br, node).cache_key
+
+    @pytest.mark.parametrize("name", APP_CASES)
+    async def test_app_audit_cases_canned(self, app_graph, app_model, app_blast, audit_cases, name):
+        case = audit_cases[name]
+        br = app_blast(case["event_file"], case["event_index"])
+        node = case["candidate_node"]
+        assert node in br.nodes
+        fake = FakeOllama(responses={node: case["canned_response"]}, chunk_size=7)
+        s = _ollama()
+        events = []
+        async with OllamaClient(s, transport=fake.transport) as client:
+            rec = await Auditor(s, client, app_graph, app_model).audit(br, node, lambda n, d: events.append(n))
+        assert rec.status == "done" and rec.verdict.severity == case["expected_severity"]
+        assert events.index("severity") < events.index("reason_delta")
+        assert rec.verdict.affected_lines == case["canned_response"]["affected_lines"]
+        assert rec.verdict.suggested_app_fix == case["canned_response"]["suggested_app_fix"]
+        assert "app_fix_unparsed" not in rec.flags and rec.prompt_version == "audit-v2"
+        src = APP_SRC[case["source_file"]]
+        assert case["expected_line_contains"] in src[rec.verdict.affected_lines[0] - 1]
+        body = fake.requests[0]
+        assert body["format"]["properties"]["suggested_app_fix"] and "engineer" in body["messages"][0]["content"]
+
+
+def _ollama_up(s) -> bool:
+    try:
+        with httpx.Client(timeout=3) as c:
+            return c.get(f"{s.ollama.url}/api/version").status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("name", APP_CASES)
+async def test_live_app_audit_cases(app_graph, app_model, app_blast, audit_cases, name):
+    """The three app cases against the real model: majority of 3 runs (§10.6 LLM goldens)."""
+    s = _load_settings()
+    if not _ollama_up(s):
+        pytest.skip("Ollama not reachable")
+    case = audit_cases[name]
+    br = app_blast(case["event_file"], case["event_index"])
+    runs = []
+    async with OllamaClient(s.ollama) as client:
+        tags = {t["name"]: t.get("digest", "") for t in await client.tags()}
+        for _ in range(3):
+            auditor = Auditor(s.ollama, client, app_graph, app_model, model_digest=tags.get(s.ollama.models.audit, ""))
+            runs.append(await auditor.audit(br, case["candidate_node"]))
+    limit = s.ollama.chat.num_ctx - s.ollama.chat.num_predict
+    for rec in runs:
+        assert rec.status == "done", rec.error
+        assert rec.prompt_eval_count is not None and rec.prompt_eval_count <= limit
+    sevs = [r.verdict.severity for r in runs]
+    assert sevs.count(case["expected_severity"]) >= 2, [(r.verdict.severity, r.verdict.reason) for r in runs]

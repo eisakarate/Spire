@@ -24,6 +24,15 @@ lineage; collapse long ``IN (…)`` / ``VALUES`` lists; finally keep only as man
 (those on ``priority_lines`` first, then the earliest) and set ``context_truncated``.
 
 The result is deterministic: the same inputs give byte-identical text.
+
+**Application candidates** (§10.5, ``slice_app``) use the scanner's ``CodeStatement`` spans instead of
+lineage. Always kept: the node's own header (attributes / decorators and the signature), nested class /
+method / function signatures, ``using`` / ``import`` lines of data-access libraries, mapped property
+declarations, and data-access lines (``SqlParameter``, ``Parameters.Add``, ``DynamicParameters``,
+``CommandType``, ``cursor.execute``, ``callproc`` …); plus every statement whose refs reach a target, with
+``context_lines`` around it. Ladder: context ±N → ±5 → 0; drop mappings and data-access lines unrelated to
+the target; finally keep only as many target statements as fit (``context_truncated``). Gap markers use the
+language's comment (``//`` or ``#``).
 """
 
 from __future__ import annotations
@@ -229,4 +238,118 @@ def slice_program(model: Any, program_id: str, targets: Iterable[str], *, budget
                             priority_lines=priority_lines, target_label=target_label, force=force)
 
 
-__all__ = ["SliceResult", "number_lines", "slice_definition", "slice_program"]
+_ATTR = re.compile(r"^\s*(\[|@)")
+_SIG_CS = re.compile(r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|static|async|override|virtual|"
+                     r"sealed|partial|abstract|readonly|new)\s+)+[\w<>\[\],.?\s]*?\b(?:class|record|struct|interface)?\s*"
+                     r"\w+\s*(?:<[^>]*>)?\s*\(|^\s*(?:(?:public|private|protected|internal|static|sealed|partial|"
+                     r"abstract)\s+)*(?:class|record|struct|interface)\s+\w+")
+_SIG_PY = re.compile(r"^\s*(?:async\s+)?def\s+\w+|^\s*class\s+\w+")
+_IMPORT = re.compile(r"^\s*(?:using\s+(?:System\.Data|Microsoft\.Data|Microsoft\.EntityFrameworkCore|Dapper|"
+                     r"System\.ComponentModel\.DataAnnotations)|(?:import|from)\s+(?:sqlalchemy|sqlmodel|django|pyodbc|"
+                     r"pymssql|psycopg2?|sqlite3|aioodbc)\b)")
+_DATA_API = re.compile(r"SqlParameter|Parameters\.Add|DynamicParameters|\.Add\(\s*\"@|CommandType|\.execute(?:many)?\(|"
+                       r"callproc|exec_driver_sql|ExecuteSql|FromSql|SqlQuery|\bQuery\w*(?:Async)?\(|Execute\w*Async\(")
+
+
+def _range(a: int, b: int) -> str:
+    return f"line {a}" if a == b else f"lines {a}–{b}"
+
+
+def slice_app(node: Any, targets: Iterable[str], *, budget_tokens: int = 4500, context_lines: int = 15,
+              chars_per_token: float = 3.0, priority_lines: Iterable[int] = (), target_label: str = "the target",
+              force: bool = False, statements: Iterable[Any] | None = None) -> SliceResult:
+    """Slice an application node (``code.models.AppNode``: ``definition``, ``start_line``, ``statements``,
+    ``language``) for the given SQL target ids. ``statements`` overrides the node's own (a class or module
+    passes its members' statements too)."""
+    raw = (node.definition or "").split("\n")
+    start_line = node.start_line
+    lines = {start_line + i: t for i, t in enumerate(raw)}
+    last = start_line + len(raw) - 1
+    full = number_lines(lines)
+    full_tokens = estimate_tokens(full, chars_per_token)
+    if full_tokens <= budget_tokens and not force:
+        return SliceResult(full, [(start_line, last)], False, False, full_tokens, context_lines)
+
+    comment = "#" if node.language == "python" else "//"
+    sig = _SIG_PY if node.language == "python" else _SIG_CS
+    tgt = set(targets)
+    header: set[int] = set()
+    for n in range(start_line, last + 1):
+        header.add(n)
+        if not _ATTR.match(lines[n]):
+            if n < last and lines[n + 1].strip() in ("{", ":"):
+                header.add(n + 1)
+            break
+    structural = {n for n in lines if n not in header and (sig.match(lines[n]) or _IMPORT.match(lines[n]))}
+    for n in sorted(structural):            # attributes / decorators directly above a nested signature
+        k = n - 1
+        while k >= start_line and _ATTR.match(lines[k]):
+            structural.add(k)
+            k -= 1
+    target_spans: list[tuple[int, int]] = []
+    optional: set[int] = set()              # mappings and data-access lines unrelated to the target
+    for st in (node.statements if statements is None else statements):
+        span = (max(st.start_line, start_line), min(st.end_line, last))
+        if span[0] > span[1]:
+            continue
+        if st.refs & tgt:
+            target_spans.append(span)
+        elif st.kind == "mapping":
+            optional.update(range(span[0], span[1] + 1))
+    optional |= {n for n in lines if _DATA_API.search(lines[n]) and not lines[n].lstrip().startswith(comment)}
+    target_spans = sorted(set(target_spans))
+    priority = set(priority_lines)
+
+    def build(ctx: int, keep_optional: bool, spans: list[tuple[int, int]]) -> SliceResult:
+        keep = set(header) | structural
+        if keep_optional:
+            keep |= optional
+        for a, b in spans:
+            keep.update(range(max(start_line, a - ctx), min(last, b + ctx) + 1))
+        for k in sorted(keep):              # an attribute / decorator keeps the declaration it decorates
+            while _ATTR.match(lines[k]) and k < last:
+                k += 1
+                keep.add(k)
+        kept = _merge(keep)
+        parts: list[str] = []
+        omitted: list[tuple[int, int, int]] = []
+        prev = start_line - 1
+        for a, b in kept:
+            if a > prev + 1:
+                omitted.append((prev + 1, a - 1, 0))
+                parts.append(f"{comment} … {_range(prev + 1, a - 1)} omitted (none reference {target_label}) …")
+            parts += [f"{n:>5}: {lines[n]}" for n in range(a, b + 1)]
+            prev = b
+        if prev < last:
+            omitted.append((prev + 1, last, 0))
+            parts.append(f"{comment} … {_range(prev + 1, last)} omitted (none reference {target_label}) …")
+        text = "\n".join(parts)
+        return SliceResult(text, kept, True, False, estimate_tokens(text, chars_per_token), ctx, omitted)
+
+    ladder: list[str] = []
+    for ctx in dict.fromkeys([context_lines, min(5, context_lines), 0]):
+        res = build(ctx, True, target_spans)
+        ladder.append(f"context ±{ctx}")
+        if res.tokens <= budget_tokens:
+            res.ladder = ladder
+            return res
+    ladder.append("dropped unrelated mappings and data-access lines")
+    res = build(0, False, target_spans)
+    if res.tokens <= budget_tokens:
+        res.ladder = ladder
+        return res
+    ladder.append("truncated target statements")
+    ordered = sorted(target_spans, key=lambda sp: (not any(sp[0] <= n <= sp[1] for n in priority), sp[0]))
+    chosen: list[tuple[int, int]] = []
+    best = build(0, False, [])
+    for sp in ordered:
+        trial = build(0, False, sorted([*chosen, sp]))
+        if trial.tokens <= budget_tokens:
+            chosen.append(sp)
+            best = trial
+    best.truncated = True
+    best.ladder = ladder
+    return best
+
+
+__all__ = ["SliceResult", "number_lines", "slice_app", "slice_definition", "slice_program"]

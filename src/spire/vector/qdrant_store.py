@@ -4,7 +4,12 @@ One point per object chunk in collection ``spire_objects`` (768-dim, Cosine):
 
 - **programs** (views, procs, functions, triggers): the §4.5 payload: reads/writes tables and columns, read
   functions and views, called / calling procs, params, flags, HITS scores;
-- **tables** and **synonyms**, so exact identifier search can return them (a synonym carries its ``target``).
+- **tables** and **synonyms**, so exact identifier search can return them (a synonym carries its ``target``);
+- **application code** (§10.5): ``CS_CLASS``, ``CS_METHOD``, ``PY_MODULE``, ``PY_CLASS``, ``PY_FUNC``, with
+  ``reads_tables`` / ``writes_tables`` / ``reads_columns`` / ``calls_procs`` filled from the ``app_*`` edges,
+  ``orm_framework`` (the data-access framework tags: ``ef_core``, ``dapper``, ``sqlalchemy`` …) and ``parent``.
+  ``object_name`` is the qualified name as written (case kept). Every point carries ``language``
+  (``sql`` | ``csharp`` | ``python``).
 
 Point id = ``uuid5(node_id)`` for chunk 0 (``node_id#n`` for later chunks, prefixed ``<workspace>/`` outside
 the default workspace), so re-ingesting is an idempotent upsert; points of objects or chunks that no longer
@@ -45,11 +50,15 @@ NAMESPACE = uuid.UUID("5f1c9a52-3c51-4d0e-9a8e-6c1d2b7f0e11")
 INDEXED = "indexed"
 PENDING = "pending_embeddings"
 
+APP_OBJECT_TYPES = {"cs_class": "CS_CLASS", "cs_method": "CS_METHOD", "py_module": "PY_MODULE",
+                    "py_class": "PY_CLASS", "py_function": "PY_FUNC"}
 OBJECT_TYPES = {"table": "TABLE", "view": "VIEW", "proc": "PROC", "trigger": "TRIGGER", "func": "FUNC",
-                "synonym": "SYNONYM"}
+                "synonym": "SYNONYM", **APP_OBJECT_TYPES}
 PROGRAM_KINDS = ("view", "proc", "func", "trigger")
+LANGUAGES = ("sql", "csharp", "python")
 KEYWORD_FIELDS = ("object_type", "func_type", "reads_tables", "writes_tables", "reads_columns", "reads_functions",
-                  "reads_views", "calls_procs", "called_by", "workspace", "node_id", "object_name", "embed_status")
+                  "reads_views", "calls_procs", "called_by", "workspace", "node_id", "object_name", "embed_status",
+                  "language", "orm_framework", "parent")
 FLAG_FIELDS = ("has_select_star", "has_dynamic_sql", "uses_temp_tables", "uses_table_vars", "has_insert_exec",
                "has_positional_insert", "uses_synonyms", "has_try_catch", "is_schemabound")
 # short names accepted by the API's ``flags=`` filter (§4.7)
@@ -87,6 +96,12 @@ class ObjectDoc:
     def embed_header(self) -> str:
         p = self.payload
         head = [f"{p['object_type']} {p['object_name']}"]
+        if p.get("language") not in (None, "sql"):
+            head.append(f"language: {p['language']}")
+            if p.get("orm_framework"):
+                head.append(f"frameworks: {', '.join(p['orm_framework'])}")
+            if p.get("parent"):
+                head.append(f"in: {_short(p['parent'])}")
         if p.get("func_type"):
             head.append(f"function type: {p['func_type']}")
         for key, label in (("params", "parameters"), ("reads_tables", "reads"), ("writes_tables", "writes"),
@@ -162,6 +177,47 @@ def _program_payload(sg: SpireGraph, n: str, model: Any = None) -> dict[str, Any
     return payload
 
 
+def _app_payload(sg: SpireGraph, n: str) -> dict[str, Any]:
+    """§4.5 lists of an application node, from its ``app_*`` edges (SQL → app)."""
+    reads_tables: set[str] = set()
+    reads_cols: set[str] = set()
+    reads_views: set[str] = set()
+    writes_tables: set[str] = set()
+    writes_cols: set[str] = set()
+    procs: set[str] = set()
+    for u, _, k in sg.g.in_edges(n, keys=True):
+        kind = u.split(":", 1)[0]
+        if k in ("app_reads", "app_maps_entity"):
+            if kind == "table":
+                reads_tables.add(_short(u))
+            elif kind == "column":
+                reads_cols.add(_short(u))
+                reads_tables.add(_table_of_column(u))
+            elif kind == "view":
+                reads_views.add(_short(u))
+            elif kind == "ocol":
+                reads_cols.add(_short(u))
+        elif k == "app_writes":
+            if kind == "column":
+                writes_cols.add(_short(u))
+                writes_tables.add(_table_of_column(u))
+            elif kind == "table":
+                writes_tables.add(_short(u))
+        elif k == "app_calls_proc":
+            procs.add(_short(u))
+    d = sg.node(n)
+    payload: dict[str, Any] = {
+        "reads_tables": sorted(reads_tables), "writes_tables": sorted(writes_tables),
+        "reads_columns": sorted(reads_cols), "writes_columns": sorted(writes_cols), "reads_functions": [],
+        "reads_views": sorted(reads_views), "calls_procs": sorted(procs), "called_by": [],
+        "params": [d["signature"]] if d.get("signature") else [], "literal_mentions": [],
+        "orm_framework": sorted(d.get("framework_tags") or ()), "parent": d.get("parent"),
+        "class_role": d.get("class_role"), "needs_review": bool(d.get("needs_review")),
+    }
+    payload.update({f: False for f in FLAG_FIELDS})
+    return payload
+
+
 def build_documents(sg: SpireGraph, model: Any = None, *, workspace: str = "default") -> list[ObjectDoc]:
     """Index documents for every program, table and synonym of a ranked graph (``model`` is optional and only
     adds dynamic-SQL ``literal_mentions``)."""
@@ -171,14 +227,19 @@ def build_documents(sg: SpireGraph, model: Any = None, *, workspace: str = "defa
         if d.get("external"):
             continue
         kind = d["kind"]
+        app = kind in APP_OBJECT_TYPES
         base: dict[str, Any] = {
-            "node_id": n, "object_name": d.get("name") or _short(n), "object_type": OBJECT_TYPES[kind],
+            "node_id": n, "object_name": _short(n) if app else d.get("name") or _short(n),
+            "object_type": OBJECT_TYPES[kind], "language": d.get("language") or "sql",
+            "orm_framework": [], "parent": None,
             "func_type": d.get("func_type"), "schema": d.get("schema"),
             "source_file": d.get("source_file"), "start_line": d.get("start_line"), "end_line": d.get("end_line"),
             "hits_authority": float(d.get("hits_authority") or 0.0), "hits_hub": float(d.get("hits_hub") or 0.0),
             "workspace": workspace,
         }
-        if kind in PROGRAM_KINDS:
+        if app:
+            base.update(_app_payload(sg, n))
+        elif kind in PROGRAM_KINDS:
             base.update(_program_payload(sg, n, model))
         else:
             base.update({k: [] for k in ("reads_tables", "writes_tables", "reads_columns", "writes_columns",
@@ -239,6 +300,7 @@ class SearchFilters:
     field names or the §4.7 short names (``insert_exec``)."""
 
     types: Iterable[str] = ()
+    languages: Iterable[str] = ()
     func_types: Iterable[str] = ()
     flags: Iterable[str] = ()
     fields: dict[str, str | list[str]] = field(default_factory=dict)
@@ -248,6 +310,10 @@ class SearchFilters:
         must: list[models.Condition] = []
         if types := [t.upper() for t in self.types]:
             must.append(models.FieldCondition(key="object_type", match=models.MatchAny(any=types)))
+        if languages := [x.lower() for x in self.languages]:
+            if bad := set(languages) - set(LANGUAGES):
+                raise ValueError(f"unknown language filter: {sorted(bad)}")
+            must.append(models.FieldCondition(key="language", match=models.MatchAny(any=languages)))
         if func_types := list(self.func_types):
             must.append(models.FieldCondition(key="func_type", match=models.MatchAny(any=func_types)))
         for f in self.flags:
@@ -452,14 +518,16 @@ class QdrantStore:
     def exact(self, query: str, filters: SearchFilters | None = None) -> list[SearchHit]:
         """Canonical identifier match. A synonym hit is followed by its target (``match='synonym_target'``)."""
         q = query.strip()
-        if ":" in q and q.split(":", 1)[0] in OBJECT_TYPES:
-            key, val = "node_id", q.lower()
+        prefix = q.split(":", 1)[0] if ":" in q else ""
+        if prefix in OBJECT_TYPES:
+            key, vals = "node_id", [q if prefix in APP_OBJECT_TYPES else q.lower()]   # app ids keep case
         else:
+            key, vals = "object_name", [q]          # application names as written
             try:
-                key, val = "object_name", parse_object_name(q).canonical
+                vals.append(parse_object_name(q).canonical)
             except ValueError:
-                return []
-        cond = [models.FieldCondition(key=key, match=models.MatchValue(value=val)),
+                pass
+        cond = [models.FieldCondition(key=key, match=models.MatchAny(any=sorted(set(vals)))),
                 models.FieldCondition(key="chunk", match=models.MatchValue(value=0))]
         cond += filters.conditions() if filters else []
         hits: list[SearchHit] = []
@@ -524,6 +592,6 @@ class QdrantStore:
         return SearchResult(self._dedupe([*exact, *rest])[:limit], used if rest or not exact else "exact", notice)
 
 
-__all__ = ["DimensionMismatch", "FLAG_ALIASES", "FLAG_FIELDS", "INDEXED", "IndexReport", "KEYWORD_FIELDS",
+__all__ = ["APP_OBJECT_TYPES", "LANGUAGES", "DimensionMismatch", "FLAG_ALIASES", "FLAG_FIELDS", "INDEXED", "IndexReport", "KEYWORD_FIELDS",
            "ObjectDoc", "PENDING", "QdrantStore", "SearchFilters", "SearchHit", "SearchResult", "build_documents",
            "point_id"]

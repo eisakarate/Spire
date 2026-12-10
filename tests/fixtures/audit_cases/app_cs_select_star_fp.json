@@ -1,0 +1,17 @@
+{
+  "event_file": "01_drop_loyaltytier.sql",
+  "event_index": 0,
+  "candidate_node": "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync",
+  "expected_severity": "FALSE_POSITIVE",
+  "expected_line_contains": "SELECT *",
+  "source_file": "csharp/OrderRepository.cs",
+  "app": true,
+  "canned_response": {
+    "severity": "FALSE_POSITIVE",
+    "confidence": 0.8,
+    "affected_lines": [57],
+    "reason": "SELECT * is materialized into Customer, which does not map LoyaltyTier. EF Core ignores result columns that no property maps, so dropping the column changes nothing for this method.",
+    "suggested_tsql_fix": null,
+    "suggested_app_fix": null
+  }
+}

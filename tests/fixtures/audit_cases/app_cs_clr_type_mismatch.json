@@ -1,0 +1,17 @@
+{
+  "event_file": "06_status_to_int.sql",
+  "event_index": 0,
+  "candidate_node": "cs_class:SpireSales.Data.Order",
+  "expected_severity": "HARD_BREAK",
+  "expected_line_contains": "Status",
+  "source_file": "csharp/OrderRepository.cs",
+  "app": true,
+  "canned_response": {
+    "severity": "HARD_BREAK",
+    "confidence": 0.9,
+    "affected_lines": [14, 15],
+    "reason": "Order.OrderStatus is a non-nullable string mapped to dbo.Orders.Status, which becomes INT NULL. EF Core reads the column with a typed getter, so materializing any Order throws InvalidCastException.",
+    "suggested_tsql_fix": null,
+    "suggested_app_fix": "[Column(\"Status\")]\npublic int? OrderStatus { get; set; }"
+  }
+}
