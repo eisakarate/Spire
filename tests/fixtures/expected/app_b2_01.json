@@ -1,0 +1,48 @@
+{
+  "file": "01_drop_loyaltytier.sql",
+  "source": "PLAN.md §10.6, event 01_drop_loyaltytier",
+  "events": [
+    {
+      "index": 0,
+      "type": "DROP_COLUMN",
+      "target": "column:dbo.customers.loyaltytier",
+      "hops": {
+        "1": ["cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync"]
+      },
+      "severity": {
+        "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync": "soft"
+      },
+      "flags_required": {
+        "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync": ["select_star_entity"]
+      },
+      "needs_review": ["cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync"],
+      "upstream_kind": {
+        "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync": "schema"
+      },
+      "causes_required": {},
+      "forbidden": [
+        "cs_class:SpireSales.Data.Customer",
+        "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync",
+        "py_module:order_service",
+        "py_class:order_service.Order",
+        "py_class:order_service.OrderSummary",
+        "py_function:order_service.latest_status",
+        "py_function:order_service.open_orders",
+        "py_function:order_service.orders_by_status",
+        "py_function:order_service.refresh_rankings",
+        "py_function:order_service.mark_shipped",
+        "py_function:order_service.customer_report",
+        "py_function:order_service.search_customers"
+      ]
+    }
+  ],
+  "graph": {
+    "edges": [
+      ["app_reads", "column:dbo.customers.loyaltytier", "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync", 0.85]
+    ],
+    "absent": [
+      ["app_maps_entity", "column:dbo.customers.loyaltytier", "cs_class:SpireSales.Data.Customer"],
+      ["app_maps_entity", "column:dbo.customers.createdat", "cs_class:SpireSales.Data.Customer"]
+    ]
+  }
+}

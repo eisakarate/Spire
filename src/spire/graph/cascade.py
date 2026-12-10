@@ -30,6 +30,13 @@ column-count mismatch. soft: everything else (type change through aliases / loca
 soft + ``needs_review``; every ``has_dynamic_sql`` object in a radius is ``needs_review``.
 
 ``impact(n) = max over paths Π(edge weight) · decay^(hop-1) · (0.8 if data) · (0.5 + 0.5·hits_hub(n))``.
+
+**Application code** (§10.4) is a separate pass over the settled SQL radius, so SQL hops, severities and
+paths never depend on it. App nodes are leaves one hop past what reaches them (``path_kind`` ``app``,
+``upstream_kind`` = the kind of the SQL path): the event's own column / table, a persisted column a data
+path changed, every app consumer of a hard program (object level), or only the readers of a soft program's
+affected ocols. Severity follows the §10.4 table; a node reached only by heuristic (0.5) edges is at most
+soft + ``needs_review``.
 """
 
 from __future__ import annotations
@@ -38,8 +45,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from spire.code import typemap
 from spire.graph.blockers import Blocker, Info, find_blockers
-from spire.graph.model import W_WEAK, SpireGraph
+from spire.graph.model import APP_EDGES, APP_KINDS, W_WEAK, SpireGraph
 from spire.sql import sqltypes
 from spire.sql.batch1_loader import Batch1Model
 from spire.sql.batch2_extractor import VALUE_EVENTS, MutationEvent
@@ -52,19 +60,27 @@ MAX_PATHS = 12
 HARD_FLAGS = frozenset({"literal_type_conflict", "positional_count_mismatch", "insert_exec_count_mismatch",
                         "signature_change", "output_column_removed"})
 _PROGRAMS = ("proc", "view", "func", "trigger")
-_KIND_ORDER = {"schema": 0, "call": 1, "data": 2}
+_KIND_ORDER = {"schema": 0, "call": 1, "data": 2, "app": 3}
+APP_HARD_FLAGS = frozenset({"mapped_column_missing", "missing_required_column", "clr_type_mismatch",
+                            "literal_type_conflict", "signature_change", "param_count_mismatch",
+                            "output_column_removed"})
+APP_WEAK = 0.5                      # heuristic app edges (§4.2): at most soft + needs_review
 _SHAPE_EVENTS = frozenset({"DROP_COLUMN", "RENAME_COLUMN", "DROP_TABLE", "RENAME_TABLE"})
 
 
 @dataclass(frozen=True)
 class CascadePath:
     nodes: tuple[str, ...]
-    kind: str                           # schema | data | call
+    kind: str                           # schema | data | call | app
     hop: int
     weight: float                       # Π edge weights along the path
+    upstream: str | None = None         # app paths: the kind of the SQL path before the app edge
 
     def to_dict(self) -> dict:
-        return {"nodes": list(self.nodes), "kind": self.kind, "hop": self.hop, "weight": round(self.weight, 6)}
+        d = {"nodes": list(self.nodes), "kind": self.kind, "hop": self.hop, "weight": round(self.weight, 6)}
+        if self.upstream:
+            d["upstream_kind"] = self.upstream
+        return d
 
 
 @dataclass
@@ -81,11 +97,19 @@ class ImpactNode:
     expanded_as: str | None = None      # severity the node was expanded with
     impact: float = 0.0
     resolved_refs: list[dict] = field(default_factory=list)
+    reach_weight: float = 0.0           # app nodes: the strongest app edge that reached the node
 
     @property
     def path_kind(self) -> str:
         best = min(self.paths, key=lambda p: (p.hop, _KIND_ORDER[p.kind]))
         return best.kind
+
+    @property
+    def upstream_kind(self) -> str | None:
+        app = [p for p in self.paths if p.kind == "app"]
+        if not app:
+            return None
+        return min(app, key=lambda p: (p.hop, _KIND_ORDER[p.upstream or "schema"], -p.weight)).upstream
 
     def to_dict(self, sg: SpireGraph) -> dict:
         n = sg.node(self.node_id)
@@ -99,6 +123,7 @@ class ImpactNode:
             "evidence": {k: sorted(v) for k, v in sorted(self.evidence.items())},
             "resolved_refs": self.resolved_refs,
             "source_file": n.get("source_file"), "start_line": n.get("start_line"), "end_line": n.get("end_line"),
+            "language": n.get("language", "sql"), "upstream_kind": self.upstream_kind,
         }
 
 
@@ -157,6 +182,7 @@ class _Cascade:
         # the target's new type (type checks); NULLABILITY_TIGHTENED keeps the type: no type contacts change
         self.new_type = (ev.after or {}).get("data_type") if ev.type == "TYPE_CHANGE" else None
         self.extra: dict[str, dict[str, set[int]]] = {}   # seed flags (OBJECT_REDEFINED, constraints, ADD_COLUMN)
+        self.data_cols: dict[str, CascadePath] = {}       # persisted columns a data path changed (app pass)
 
     # --- bookkeeping ------------------------------------------------------------------------------------
     def pl(self, node: str) -> ProgramLineage | None:
@@ -217,28 +243,7 @@ class _Cascade:
         if pl is None:
             return
         ev = self.ev
-        # type contacts
-        for c in pl.comparisons:
-            for a, b in c.sides():
-                if a.kind != "column" or not a.direct:
-                    continue
-                for ref, t in self.typed(a.refs):
-                    if not self.following(pl, a.local_key):
-                        continue
-                    assigning = c.op in ("set", "values", "assign", "arg")
-                    target_side = assigning and a is c.right   # a value flowing into b
-                    if b.kind == "literal" and not target_side:
-                        if not sqltypes.literal_converts(b.text, b.is_string, t):
-                            self.flag(imp, "literal_type_conflict", [c.line])
-                        elif not b.is_string and sqltypes.broad(t) == "string":
-                            self.flag(imp, "implicit_conversion", [c.line])
-                    elif b.kind in ("variable", "parameter") and b.data_type:
-                        if sqltypes.conflicts(t, b.data_type):
-                            self.flag(imp, "param_type_conflict", [c.line])
-                        elif target_side and sqltypes.narrower(b.data_type, t):
-                            self.flag(imp, "precision_overflow_risk", [c.line])
-                    elif target_side and b.kind == "column" and not self.typed(b.refs) and b.data_type:
-                        self._conversion(imp, b.data_type, t, [c.line])
+        self._type_contacts(imp, pl.comparisons, pl)
         # values written into catalog columns / declared locals
         for ref, w in pl.writes().items():
             if self.aff.get(ref) or not ref.startswith(("column:", "temp:")):
@@ -283,6 +288,30 @@ class _Cascade:
                     self.flag(imp, "positional_count_mismatch", w.lines)
         if ev.hard and imp.kind == "view" and self._wildcard_reads(imp.node_id) & set(self.aff):
             self.flag(imp, "select_star_refresh")
+
+    def _type_contacts(self, imp: ImpactNode, comparisons, pl: ProgramLineage | None) -> None:
+        """Comparisons / assignments of an affected column with literals, variables and other columns."""
+        for c in comparisons:
+            for a, b in c.sides():
+                if a.kind != "column" or not a.direct:
+                    continue
+                for ref, t in self.typed(a.refs):
+                    if pl is not None and not self.following(pl, a.local_key):
+                        continue
+                    assigning = c.op in ("set", "values", "assign", "arg")
+                    target_side = assigning and a is c.right   # a value flowing into b
+                    if b.kind == "literal" and not target_side:
+                        if not sqltypes.literal_converts(b.text, b.is_string, t):
+                            self.flag(imp, "literal_type_conflict", [c.line])
+                        elif not b.is_string and sqltypes.broad(t) == "string":
+                            self.flag(imp, "implicit_conversion", [c.line])
+                    elif b.kind in ("variable", "parameter") and b.data_type:
+                        if sqltypes.conflicts(t, b.data_type):
+                            self.flag(imp, "param_type_conflict", [c.line])
+                        elif target_side and sqltypes.narrower(b.data_type, t):
+                            self.flag(imp, "precision_overflow_risk", [c.line])
+                    elif target_side and b.kind == "column" and not self.typed(b.refs) and b.data_type:
+                        self._conversion(imp, b.data_type, t, [c.line])
 
     def _conversion(self, imp: ImpactNode, target: str | None, value: str | None, lines) -> None:
         if not target or not value:
@@ -497,6 +526,9 @@ class _Cascade:
             for u, pc, d in sg.edges_of("derives"):
                 if u in self.aff and x in (d.get("by") or ()) and sg.node(pc)["kind"] in ("column", "temp"):
                     self.aff.setdefault(pc, None)
+                    known = self.data_cols.get(pc)
+                    if known is None or (hop, -path.weight) < (known.hop, -known.weight):
+                        self.data_cols[pc] = CascadePath(path.nodes + (pc,), "data", hop, path.weight)
                     for _, r, rd in sg.g.out_edges(pc, data=True):
                         if rd["kind"] == "reads" and r != x:
                             self.reach(r, hop + 1, path.nodes + (pc, r), "data",
@@ -555,6 +587,216 @@ class _Cascade:
                 imp.resolved_refs.sort(key=lambda r: (r["line"] or 0, r["text"]))
 
 
+class _AppPass:
+    """§10.4: application consumers of a settled SQL radius. Only adds app nodes to ``c.nodes``."""
+
+    def __init__(self, c: _Cascade) -> None:
+        self.c, self.sg, self.ev = c, c.sg, c.ev
+        self.app = c.m.app
+        self.found: dict[str, ImpactNode] = {}
+
+    # --- helpers ----------------------------------------------------------------------------------------
+    def app_edges(self, src: str) -> list[tuple[str, dict]]:
+        return sorted(((v, d) for _, v, d in self.sg.g.out_edges(src, data=True) if d["kind"] in APP_EDGES),
+                      key=lambda e: (e[0], e[1]["kind"]))
+
+    def reach(self, node: str, hop: int, path: tuple[str, ...], upstream: str, weight: float, edge: dict,
+              cause: str) -> ImpactNode | None:
+        if hop > self.c.max_hops:
+            return None
+        imp = self.found.get(node)
+        if imp is None:
+            imp = self.found[node] = ImpactNode(node, self.sg.node(node)["kind"], hop)
+        elif hop < imp.hop:
+            imp.hop = hop
+        p = CascadePath(path, "app", hop, weight * edge.get("weight", 1.0), upstream)
+        if p not in imp.paths and len(imp.paths) < MAX_PATHS:
+            imp.paths.append(p)
+        imp.causes.add(cause)
+        imp.reach_weight = max(imp.reach_weight, edge.get("weight", 1.0))
+        return imp
+
+    def mapping(self, col: str, entity: str | None, reader: str) -> dict | None:
+        """The ``app_maps_entity`` edge of ``col`` into the entity class a reader materializes."""
+        if not entity:
+            return None
+        lang = self.sg.node(reader).get("language")
+        for v, d in self.app_edges(col):
+            n = self.sg.node(v)
+            if d["kind"] == "app_maps_entity" and n.get("language") == lang and (
+                    v.rsplit(".", 1)[-1] == entity or v.split(":", 1)[1] == entity):
+                return d
+        return None
+
+    # --- contacts ---------------------------------------------------------------------------------------
+    def column(self, col: str, path: CascadePath, cause: str) -> None:
+        """App consumers of an affected column: the event's own column (``direct``) or a data path."""
+        ev, c = self.ev, self.c
+        seed = cause == "direct"
+        new_type = c.aff.get(col) if seed else None
+        for v, d in self.app_edges(col):
+            kind = d["kind"]
+            mapped = d if kind == "app_maps_entity" else None
+            entity_read = bool(d.get("whole_entity"))
+            why = cause
+            if kind == "app_reads" and d.get("select_star_entity"):
+                mapped = self.mapping(col, d.get("via_entity"), v)
+                entity_read = mapped is not None
+                if mapped is None:
+                    why = "select_star"
+            elif entity_read:
+                mapped = self.mapping(col, d.get("via_entity"), v)
+            imp = self.reach(v, path.hop + 1, path.nodes + (v,), path.kind, path.weight, d, why)
+            if imp is None:
+                continue
+            lines = d.get("lines") or ()
+            if why == "select_star":
+                c.flag(imp, "select_star_entity", lines)
+                imp.needs_review = True
+            if not seed:
+                continue
+            if ev.type in _SHAPE_EVENTS and (kind == "app_maps_entity" or entity_read):
+                c.flag(imp, "mapped_column_missing", lines)
+            if ev.type == "TYPE_CHANGE" and mapped is not None:
+                if typemap.clr_incompatible(mapped.get("clr_type"), new_type):
+                    c.flag(imp, "clr_type_mismatch", lines)
+                if typemap.orm_incompatible(mapped.get("orm_type"), new_type):
+                    c.flag(imp, "orm_type_mismatch", lines)
+                if (kind == "app_maps_entity" and typemap.clr_non_nullable(mapped.get("clr_type"))
+                        and {"implicit_nullability_change", "nullability_relaxed"} & set(ev.flags)):
+                    c.flag(imp, "nullable_mismatch", lines)
+            if ev.type == "NULLABILITY_TIGHTENED" and kind == "app_writes":
+                m = self.mapping(col, d.get("via_entity"), v)
+                if m is not None and m.get("nullable"):
+                    c.flag(imp, "null_write_risk", lines)
+
+    def program(self, x: str, path: CascadePath, sev: str) -> None:
+        """App consumers of a SQL program in the radius: all of them when it is hard (object level), only
+        readers of its affected ocols / output parameters when it is soft."""
+        hard = sev == "hard"
+        sg, c = self.sg, self.c
+        for v, d in self.app_edges(x):
+            if hard:
+                self.reach(v, path.hop + 1, path.nodes + (v,), path.kind, path.weight, d,
+                           "call" if d["kind"] == "app_calls_proc" else "object_level")
+            elif d["kind"] == "app_calls_proc":
+                outs = {o for o in sg.consumers(x, "produces") if o in c.aff
+                        and sg.node(o).get("ocol_kind") == "output_param"
+                        and (sg.node(o).get("column") or "").lower() in set(d.get("output_params") or ())}
+                if outs:
+                    imp = self.reach(v, path.hop + 1, path.nodes + (v,), path.kind, path.weight, d, "contract")
+                    if imp is not None and any(c.aff.get(o) for o in outs):
+                        c.flag(imp, "result_set_type_change", d.get("lines") or ())
+        for o in sg.consumers(x, "produces"):
+            if not hard and o not in c.aff:
+                continue
+            for v, d in self.app_edges(o):
+                imp = self.reach(v, path.hop + 1, path.nodes + (o, v), path.kind, path.weight, d,
+                                 "object_level" if hard else "contract")
+                if imp is not None and not hard and c.aff.get(o):
+                    c.flag(imp, "result_set_type_change", d.get("lines") or ())
+
+    def redefined(self) -> None:
+        ev, sg, c, x = self.ev, self.sg, self.c, self.ev.target
+        diff = ev.diff or {}
+        sig = diff.get("signature", {})
+        removed, changed = set(sig.get("removed") or ()), set(sig.get("changed") or ())
+        added_required = set(sig.get("added_required") or ())
+        params = (ev.after or {}).get("params") or {}
+        required = [k for k, p in params.items() if p.get("default") is None and p.get("direction", "in") == "in"]
+        for v, d in self.app_edges(x):
+            if d["kind"] != "app_calls_proc":
+                continue
+            flags: list[str] = []
+            bound = set(d.get("param_bindings") or ())
+            pos = d.get("positional_args")
+            if bound & removed or (pos is None and added_required - bound):
+                flags.append("signature_change")
+            if pos is not None and (pos > len(params) or pos < len(required)):
+                flags.append("param_count_mismatch")
+            if bound & changed:
+                flags.append("param_type_conflict")
+            if flags:
+                imp = self.reach(v, 1, (x, v), "call", 1.0, d, "contract")
+                for f in flags:
+                    c.flag(imp, f, d.get("lines") or ())
+        gone = set(diff.get("output_columns", {}).get("removed") or ())
+        for o in sg.consumers(x, "produces"):
+            if sg.node(o).get("column") in gone:
+                for v, d in self.app_edges(o):
+                    imp = self.reach(v, 1, (x, o, v), "schema", 1.0, d, "contract")
+                    c.flag(imp, "output_column_removed", d.get("lines") or ())
+
+    def add_column(self) -> None:
+        after = self.ev.after or {}
+        if after.get("nullable", True) or after.get("has_default"):
+            return
+        table = self.ev.target
+        for src in [table] + self.sg.consumers(table, "has_column"):
+            for v, d in self.app_edges(src):
+                if d["kind"] == "app_writes" and set(d.get("op") or ()) & {"insert", "merge_insert"}:
+                    imp = self.reach(v, 1, (table, v), "schema", 1.0, d, "contract")
+                    self.c.flag(imp, "missing_required_column", d.get("lines") or ())
+
+    # --- run --------------------------------------------------------------------------------------------
+    def run(self) -> None:
+        ev, sg, c = self.ev, self.sg, self.c
+        t = ev.type
+        seed = CascadePath((ev.target,), "schema", 0, 1.0)
+        if t in ("DROP_COLUMN", "TYPE_CHANGE", "NULLABILITY_TIGHTENED", "RENAME_COLUMN"):
+            self.column(ev.target, seed, "direct")
+        elif t in ("DROP_TABLE", "RENAME_TABLE"):
+            for v, d in self.app_edges(ev.target):
+                self.reach(v, 1, (ev.target, v), "schema", 1.0, d, "direct")
+            for col in sg.consumers(ev.target, "has_column"):
+                self.column(col, CascadePath((ev.target, col), "schema", 0, 1.0), "direct")
+        elif t == "ADD_COLUMN":
+            self.add_column()
+        elif t == "OBJECT_REDEFINED":
+            self.redefined()
+        elif t == "DROP_OBJECT":
+            self.program(ev.target, seed, "hard")
+        for col, path in sorted(c.data_cols.items()):
+            self.column(col, path, "data")
+        for imp in sorted(list(c.nodes.values()), key=lambda n: n.node_id):
+            if imp.kind in APP_KINDS:
+                continue
+            best = c.best_path(imp)
+            if imp.kind in _PROGRAMS:
+                self.program(imp.node_id, best, imp.severity)
+            elif imp.kind == "column":       # a computed column in the radius
+                self.column(imp.node_id, best, "object_level" if imp.severity == "hard" else "contract")
+
+    def finish(self) -> None:
+        c = self.c
+        for imp in self.found.values():
+            node = self.sg.node(imp.node_id)
+            if node.get("needs_review"):
+                imp.needs_review = True
+            a = self.app.nodes.get(imp.node_id) if self.app else None
+            if a is not None and a.comparisons:
+                c._type_contacts(imp, a.comparisons, None)
+                if self.ev.type == "NULLABILITY_TIGHTENED":
+                    for cmp in a.comparisons:
+                        if (cmp.op in ("set", "values") and self.ev.target in cmp.left.refs
+                                and (cmp.right.kind in ("variable", "parameter")
+                                     or (cmp.right.kind == "literal" and cmp.right.text.upper() == "NULL"))):
+                            c.flag(imp, "null_write_risk", [cmp.line])
+            hard = bool(imp.causes & {"object_level", "call"} or imp.flags & APP_HARD_FLAGS
+                        or ("direct" in imp.causes and self.ev.hard))
+            if imp.reach_weight <= APP_WEAK:
+                hard, imp.needs_review = False, True
+            imp.severity = "hard" if hard else "soft"
+            if "data" in imp.causes:
+                c.flag(imp, "data_path")
+            hub = node.get("hits_hub") or 0.0
+            best = max(p.weight * c.decay ** max(p.hop - 1, 0) * (DATA_FACTOR if p.upstream == "data" else 1.0)
+                       for p in imp.paths)
+            imp.impact = best * (0.5 + 0.5 * hub)
+            imp.paths.sort(key=lambda p: (p.hop, _KIND_ORDER[p.upstream or "schema"], -p.weight, p.nodes))
+            c.nodes[imp.node_id] = imp
+
+
 def blast_radius(sg: SpireGraph, model: Batch1Model, ev: MutationEvent, *, max_hops: int = MAX_HOPS,
                  decay: float = DECAY, data_paths: bool = False) -> BlastRadius:
     """Blockers, info and the ranked, hop-bucketed radius of one event (§4.7 ``blast-radius``)."""
@@ -563,6 +805,10 @@ def blast_radius(sg: SpireGraph, model: Batch1Model, ev: MutationEvent, *, max_h
     if ev.resolved and ev.target in sg:
         c.run()
         c.finish()
+        if getattr(model, "app", None):
+            a = _AppPass(c)
+            a.run()
+            a.finish()
     else:
         c.warnings.append(f"event target {ev.target} is not in the Batch 1 graph")
     auth = sg.node(ev.target).get("hits_authority") if ev.target in sg else None
@@ -570,4 +816,4 @@ def blast_radius(sg: SpireGraph, model: Batch1Model, ev: MutationEvent, *, max_h
                        {"max_hops": max_hops, "decay": decay, "data_paths": data_paths}, c.warnings)
 
 
-__all__ = ["BlastRadius", "CascadePath", "DATA_FACTOR", "DECAY", "ImpactNode", "MAX_HOPS", "blast_radius"]
+__all__ = ["APP_HARD_FLAGS", "BlastRadius", "CascadePath", "DATA_FACTOR", "DECAY", "ImpactNode", "MAX_HOPS", "blast_radius"]

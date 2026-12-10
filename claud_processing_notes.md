@@ -12,6 +12,37 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-09 **M12 done.** App graph, cascade and HITS (PLAN.md §10.4, §4.3). 703 tests pass (19 more).
+  - **Graph.**
+    - The app kinds join the `program` partition. `app_*` edges point SQL → app with `confidence_source`
+      weights, and `app_contains` is structural.
+    - The builder adds them only when `model.app` is set, so the SQL-only graph is byte-for-byte the same and
+      `hits_scores.json` did not move.
+  - **Cascade.**
+    - The app rules run as a separate `_AppPass` over the settled SQL radius, so SQL results cannot depend on
+      app code. Test G checks this field by field for all 9 events.
+    - App nodes are leaves one hop past what reaches them, with `path_kind="app"` and
+      `CascadePath.upstream` giving `upstream_kind`.
+    - Data-path columns are tracked in `_Cascade.data_cols`, which is bookkeeping only.
+    - The T-SQL type-contact loop is now `_type_contacts(imp, comparisons, pl)`. App comparisons reuse it
+      with `pl=None`.
+  - **Severity.**
+    - Type families come from `code/typemap.py`: CLR family mismatch is hard, ORM family mismatch is soft.
+    - `nullable_mismatch` applies only to mapping edges.
+    - A `SELECT *` entity that does not map the column becomes `select_star` (soft + review). If the entity
+      does map it, it is treated like a whole-entity read.
+    - A node whose strongest reaching edge has weight ≤ 0.5 is capped at soft + `needs_review`.
+  - **Signature checks.** `param_count_mismatch` uses bounds, not equality: positional > all params, or <
+    required params. This is a deliberate refinement of the §10.4 "≠".
+  - **ADD_COLUMN.** The extractor now records `after.has_default` (DEFAULT or IDENTITY), so an app INSERT is
+    flagged only for NOT NULL columns without a default.
+  - **HITS.** `app_*` edges are reversed. In the container closure, a repository/context/other `cs_class` or a
+    `py_module` depends on its members' SQL dependencies at 1.0. OrderRepository becomes the top hub (1.0)
+    and `order_service` scores 0.94; `dbo.orders` stays the top authority.
+  - **CLI.** `analyze` takes `.cs`/`.py` files and scans directories recursively (the excludes apply). App
+    rows get `C#`/`Py` badges and `(app via <upstream>)`.
+  - `expected/app_b2_{01,03,05,06}.json` are hand-written from the §10.6 tables, including `graph` edge
+    assertions. The `b2_*` glob in `test_cascade_engine.py` does not pick them up.
 - 2026-12-09 **M11 done.** Application-code scanners in `src/spire/code/` (47 new tests in `tests/test_app_code_scanner.py`; 684 pass in total).
   - **Modules:**
     - `models.py`: `AppNode`, `AppRef` (merging duplicate edges keeps the strongest evidence), `AppModel`, `CodeStatement`.

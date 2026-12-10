@@ -1,6 +1,7 @@
-"""Application-code scanners (PLAN.md §10, M11): groups A–E of §10.7, plus discovery and settings.
+"""Application code (PLAN.md §10): scanners (M11, groups A–E of §10.7, plus discovery and settings) and the
+app graph, cascade and ranking (M12, groups F–H).
 
-Groups F–I (graph, cascade, ranking, index/audit) arrive with M12–M13.
+Group I (index / audit) arrives with M13.
 """
 
 from __future__ import annotations
@@ -703,3 +704,267 @@ class TestSourcesAndSettings:
         sql_only = load_batch1(batch1_sources)
         assert sql_only.app is None
         assert set(model.programs) == set(sql_only.programs)
+
+
+# ================================================================================================ F–H (M12)
+
+import dataclasses  # noqa: E402
+import json  # noqa: E402
+
+from spire.graph.builder import build_graph  # noqa: E402
+from spire.graph.cascade import blast_radius  # noqa: E402
+from spire.graph.model import APP_EDGES, APP_KINDS  # noqa: E402
+from spire.graph.ranking import rank_graph  # noqa: E402
+from spire.graph.snapshot import hits_snapshot  # noqa: E402
+from spire.sql.batch2_extractor import MutationEvent, extract_events  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+APP_EXPECTED = sorted((FIXTURES / "expected").glob("app_b2_*.json"))
+
+
+@pytest.fixture(scope="module")
+def app_model(batch1_sources):
+    return load_batch1([*batch1_sources, APP])
+
+
+@pytest.fixture(scope="module")
+def app_graph(app_model):
+    sg = build_graph(app_model)
+    rank_graph(sg)
+    return sg
+
+
+@pytest.fixture(scope="module")
+def app_blast(app_graph, app_model):
+    memo: dict = {}
+
+    def get(file: str, index: int = 0):
+        if (file, index) not in memo:
+            ev = extract_events(app_model, [FIXTURES / "batch2" / file]).events[index]
+            memo[(file, index)] = blast_radius(app_graph, app_model, ev)
+        return memo[(file, index)]
+    return get
+
+
+def sql_events(model) -> list[tuple[str, int]]:
+    out = []
+    for f in sorted((FIXTURES / "batch2").glob("0[1-9]_*.sql")):
+        out += [(f.name, i) for i in range(len(extract_events(model, [f]).events))]
+    return out
+
+
+def is_app(node_id: str) -> bool:
+    return node_id.split(":", 1)[0] in APP_KINDS
+
+
+# ------------------------------------------------------------------------------------------------ F
+class TestAppGraph:
+    def test_nodes_and_no_phantom_sql_nodes(self, app_graph, app_model):
+        known = app_model.catalog.node_ids() | set(app_model.ocols())
+        sql = {n for n in app_graph.g.nodes if not is_app(n)}
+        assert sql == known
+        apps = {n for n in app_graph.g.nodes if is_app(n)}
+        assert apps == set(app_model.app.nodes) and len(apps) == 21
+        cs = app_graph.node(REPO + "CountShipped")
+        assert cs["partition"] == "program" and cs["language"] == "csharp"
+        assert cs["file_path"] == "csharp/OrderRepository.cs" and cs["source_file"] == cs["file_path"]
+        assert cs["parent"] == "cs_class:SpireSales.Data.OrderRepository"
+        assert app_graph.node("cs_class:SpireSales.Data.OrderRepository")["class_role"] == "repository"
+        assert app_graph.node("py_module:order_service")["framework_tags"] == {"sqlalchemy", "pyodbc", "pymssql"}
+
+    def test_app_edges_point_sql_to_app_with_exact_weights(self, app_graph, app_model):
+        edges = list(app_graph.edges_of(*APP_EDGES))
+        assert len(edges) == len(app_model.app.refs)
+        for u, v, d in edges:
+            assert not is_app(u) and is_app(v), (u, v)
+            ref = app_model.app.edge(d["kind"], u, v)
+            assert d["weight"] == ref.weight and d["confidence_source"] == ref.confidence_source
+        assert {d["weight"] for _, _, d in edges} == {1.0, 0.85, 0.5}
+        for f in APP_EXPECTED:
+            g = json.loads(f.read_text(encoding="utf-8"))["graph"]
+            for kind, u, v, w in g["edges"]:
+                assert app_graph.edge(u, v, kind)["weight"] == w, (f.name, kind, u, v)
+            for kind, u, v in g["absent"]:
+                assert app_graph.edge(u, v, kind) is None, (f.name, kind, u, v)
+        p = app_graph.edge("proc:dbo.usp_processorderbatch", REPO + "ProcessBatchAsync", "app_calls_proc")
+        assert p["param_bindings"] == {"@status", "@laststatus", "@processedcount"}
+        assert app_graph.edge("proc:dbo.usp_searchcustomers", SVC + "search_customers",
+                              "app_calls_proc")["positional_args"] == 2
+        assert app_graph.edge("column:dbo.orders.status", REPO + "CountShipped", "app_reads")["lines"] == {70}
+
+    def test_app_contains(self, app_graph):
+        repo = "cs_class:SpireSales.Data.OrderRepository"
+        assert len(app_graph.consumers(repo, "app_contains")) == 7
+        assert len(app_graph.consumers("py_module:order_service", "app_contains")) == 9
+        for u, v, _ in app_graph.edges_of("app_contains"):
+            assert is_app(u) and is_app(v) and app_graph.node(v)["parent"] == u
+
+    def test_excludes_honoured(self, batch1_sources, tmp_path):
+        (tmp_path / "Migrations").mkdir()
+        (tmp_path / "Migrations" / "Init.cs").write_bytes(
+            (APP / "csharp" / "OrderRepository.cs").read_bytes().replace(b"SpireSales.Data", b"Old.Data"))
+        (tmp_path / "Repo.cs").write_bytes((APP / "csharp" / "OrderRepository.cs").read_bytes())
+        sg = build_graph(load_batch1([*batch1_sources, tmp_path]))
+        assert not any(n.startswith(("cs_class:Old.", "cs_method:Old.")) for n in sg.g.nodes)
+        assert REPO + "CountShipped" in sg
+
+    def test_without_app_files_graph_is_unchanged(self, batch1_graph, app_graph):
+        sql = {n for n in app_graph.g.nodes if not is_app(n)}
+        assert set(batch1_graph.g.nodes) == sql
+        sql_edges = {(u, v, k) for u, v, k in app_graph.g.edges(keys=True) if not is_app(u) and not is_app(v)}
+        assert set(batch1_graph.g.edges(keys=True)) == sql_edges
+        for u, v, k in batch1_graph.g.edges(keys=True):
+            assert batch1_graph.g.edges[u, v, k] == app_graph.g.edges[u, v, k]
+        assert not any(is_app(n) for n in batch1_graph.g.nodes)
+
+
+# ------------------------------------------------------------------------------------------------ G
+def _app_cases():
+    for f in APP_EXPECTED:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        for e in data["events"]:
+            yield pytest.param(data["file"], e, id=f"{f.stem}[{e['index']}]")
+
+
+class TestAppCascade:
+    @pytest.mark.parametrize(("file", "exp"), list(_app_cases()))
+    def test_expected(self, app_blast, file, exp):
+        br = app_blast(file, exp["index"])
+        assert (br.event.type, br.event.target) == (exp["type"], exp["target"])
+        hops = {}
+        for n in br.nodes.values():
+            if is_app(n.node_id):
+                hops.setdefault(str(n.hop), set()).add(n.node_id)
+        assert hops == {h: set(ids) for h, ids in exp["hops"].items()}
+        for nid, sev in exp["severity"].items():
+            assert br.node(nid).severity == sev, nid
+        for nid, flags in exp["flags_required"].items():
+            assert set(flags) <= br.node(nid).flags, (nid, br.node(nid).flags)
+        review = {n.node_id for n in br.nodes.values() if is_app(n.node_id) and n.needs_review}
+        assert review == set(exp["needs_review"])
+        for nid, up in exp["upstream_kind"].items():
+            assert br.node(nid).upstream_kind == up and br.node(nid).path_kind == "app", nid
+        for nid, causes in exp["causes_required"].items():
+            assert set(causes) <= br.node(nid).causes, nid
+        for nid, ev in exp.get("evidence", {}).items():
+            for flag, lines in ev.items():
+                assert set(lines) <= br.node(nid).evidence[flag], (nid, flag)
+        for nid in exp["forbidden"]:
+            assert nid not in br, nid
+
+    def test_app_nodes_are_leaves_and_paths_start_at_the_target(self, app_blast, app_graph):
+        br = app_blast("06_status_to_int.sql")
+        for n in br.nodes.values():
+            for p in n.paths:
+                assert p.nodes[0] == br.event.target
+                assert not any(is_app(x) for x in p.nodes[:-1]), p.nodes    # nothing continues from app code
+                assert (p.kind == "app") == is_app(n.node_id)
+        d = br.to_dict(app_graph)
+        card = next(c for c in d["hops"]["1"] if c["node_id"] == REPO + "CountShipped")
+        assert card["language"] == "csharp" and card["upstream_kind"] == "schema" and card["path_kind"] == "app"
+        assert card["source_file"] == "csharp/OrderRepository.cs"
+        sql_card = next(c for c in d["hops"]["1"] if c["node_id"] == "proc:dbo.usp_processorderbatch")
+        assert sql_card["language"] == "sql" and sql_card["upstream_kind"] is None
+
+    def test_sql_results_identical_with_and_without_app_files(self, app_blast, blast, app_model):
+        events = sql_events(app_model)
+        assert len(events) == 9
+        for file, i in events:
+            with_app, sql_only = app_blast(file, i), blast(file, i)
+            sql_nodes = {k: v for k, v in with_app.nodes.items() if not is_app(k)}
+            assert set(sql_nodes) == set(sql_only.nodes), (file, i)
+            for k, n in sql_only.nodes.items():
+                m = sql_nodes[k]
+                assert (m.hop, m.severity, m.flags, m.needs_review, m.paths, m.causes) == \
+                       (n.hop, n.severity, n.flags, n.needs_review, n.paths, n.causes), (file, i, k)
+            assert [b.to_dict() for b in with_app.blockers] == [b.to_dict() for b in sql_only.blockers]
+            assert with_app.affected == sql_only.affected
+
+    def _with_app(self, batch1_model, code: str, name: str, module: str | None = None):
+        src = CodeSource.from_text(name, textwrap.dedent(code).lstrip("\n"), module=module)
+        model = dataclasses.replace(batch1_model, app=scan_app(batch1_model, [src]))
+        sg = build_graph(model)
+        return model, sg
+
+    @staticmethod
+    def _event(model, sql: str):
+        from spire.sql.batching import SqlSourceFile
+        return extract_events(model, [SqlSourceFile.from_text("m.sql", sql)]).events[0]
+
+    PY = """
+        def add_customer(conn, code, name):
+            conn.cursor().execute("INSERT INTO dbo.Customers (CustomerCode, FullName) VALUES (?, ?)", code, name)
+
+        def touch(conn, cid):
+            conn.cursor().execute("UPDATE dbo.Customers SET Email = ? WHERE CustomerId = ?", None, cid)
+
+        def names(conn):
+            return conn.cursor().execute("SELECT FullName FROM dbo.Customers").fetchall()
+    """
+
+    def test_add_column_not_null_without_default(self, batch1_model):
+        model, sg = self._with_app(batch1_model, self.PY, "crm.py", "crm")
+        br = blast_radius(sg, model, self._event(model, "ALTER TABLE dbo.Customers ADD Region INT NOT NULL;"))
+        n = br.node("py_function:crm.add_customer")
+        assert n.severity == "hard" and "missing_required_column" in n.flags and n.hop == 1
+        assert "py_function:crm.names" not in br and "py_function:crm.touch" not in br
+        ok = blast_radius(sg, model, self._event(model, "ALTER TABLE dbo.Customers ADD Region INT NOT NULL DEFAULT 0;"))
+        assert "py_function:crm.add_customer" not in ok
+        nullable = blast_radius(sg, model, self._event(model, "ALTER TABLE dbo.Customers ADD Region INT NULL;"))
+        assert not any(is_app(k) for k in nullable.nodes)
+
+    def test_drop_table_reaches_every_reference_hard(self, batch1_model):
+        model, sg = self._with_app(batch1_model, self.PY, "crm.py", "crm")
+        ev = MutationEvent("e1", "DROP_TABLE", "table:dbo.customers", "DROP TABLE dbo.Customers", "m.sql", 1, 1)
+        br = blast_radius(sg, model, ev)
+        for f in ("add_customer", "touch", "names"):
+            assert br.node(f"py_function:crm.{f}").severity == "hard"
+
+    def test_nullability_tightened_null_write_risk(self, batch1_model):
+        model, sg = self._with_app(batch1_model, self.PY, "crm.py", "crm")
+        br = blast_radius(sg, model, self._event(model, "ALTER TABLE dbo.Customers ALTER COLUMN Email VARCHAR(200) NOT NULL;"))
+        n = br.node("py_function:crm.touch")
+        assert n.severity == "soft" and "null_write_risk" in n.flags
+        assert "py_function:crm.names" not in br
+
+    def test_heuristic_only_edges_cap_at_soft(self, app_blast):
+        br = app_blast("06_status_to_int.sql")
+        n = br.node(REPO + "GetCurrentStatusAsync")
+        assert n.reach_weight == 0.5 and n.severity == "soft" and n.needs_review
+
+
+# ------------------------------------------------------------------------------------------------ H
+class TestAppRanking:
+    def test_container_hubs(self, app_graph):
+        hub = lambda n: app_graph.node(n)["hits_hub"]  # noqa: E731
+        repo = "cs_class:SpireSales.Data.OrderRepository"
+        for m in app_graph.consumers(repo, "app_contains"):
+            assert hub(repo) > hub(m), m
+        assert hub(repo) > hub("proc:dbo.usp_writeauditentry")
+        mod = "py_module:order_service"
+        for f in app_graph.consumers(mod, "app_contains"):
+            if f.startswith("py_function:"):
+                assert hub(mod) > hub(f), f
+
+    def test_orders_stays_top_authority(self, app_graph):
+        top = max(app_graph.g.nodes, key=lambda n: app_graph.node(n)["hits_authority"])
+        assert top == "table:dbo.orders"
+
+    def test_sql_only_hits_unchanged(self, batch1_graph, fixtures_dir):
+        golden = json.loads((fixtures_dir / "expected" / "hits_scores.json").read_text(encoding="utf-8"))
+        snap = hits_snapshot(batch1_graph)
+        assert set(snap) == set(golden)
+        for n, sc in golden.items():
+            assert snap[n] == pytest.approx(sc, abs=1e-5), n
+
+
+class TestCliAppNodes:
+    def test_cli_lists_app_nodes(self, capsys):
+        from spire.__main__ import main
+
+        rc = main(["analyze", str(FIXTURES / "batch1"), str(APP), "-m", str(FIXTURES / "batch2" / "05_misc.sql")])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "21 app objects (2 files)" in out
+        assert "C# SpireSales.Data.OrderRepository.SearchCustomersAsync (app via call)  signature_change" in out
+        assert "Py order_service.search_customers" in out and "param_count_mismatch" in out

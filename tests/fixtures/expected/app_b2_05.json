@@ -1,0 +1,39 @@
+{
+  "file": "05_misc.sql",
+  "source": "PLAN.md §10.6, event 05_misc (third event: ALTER PROCEDURE dbo.usp_SearchCustomers, @SortColumn removed)",
+  "events": [
+    {
+      "index": 2,
+      "type": "OBJECT_REDEFINED",
+      "target": "proc:dbo.usp_searchcustomers",
+      "hops": {
+        "1": [
+          "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync",
+          "py_function:order_service.search_customers"
+        ]
+      },
+      "severity": {
+        "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync": "hard",
+        "py_function:order_service.search_customers": "hard"
+      },
+      "flags_required": {
+        "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync": ["signature_change"],
+        "py_function:order_service.search_customers": ["param_count_mismatch"]
+      },
+      "needs_review": [],
+      "upstream_kind": {
+        "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync": "call",
+        "py_function:order_service.search_customers": "call"
+      },
+      "causes_required": {},
+      "forbidden": []
+    }
+  ],
+  "graph": {
+    "edges": [
+      ["app_calls_proc", "proc:dbo.usp_searchcustomers", "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync", 1.0],
+      ["app_calls_proc", "proc:dbo.usp_searchcustomers", "py_function:order_service.search_customers", 1.0]
+    ],
+    "absent": []
+  }
+}

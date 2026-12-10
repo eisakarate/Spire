@@ -21,6 +21,9 @@ Edge construction, provider → consumer:
 ``has_column``     table → column (also ``##temp`` → its columns); ``has_constraint`` table / column →
                    constraint (``role``: key | include | ref | expression)
 ``resolves_to``    synonym → its local target
+``app_*``          SQL node → C# / Python node (§10): ``app_maps_entity``, ``app_reads``, ``app_writes``,
+                   ``app_calls_proc``; ``weight`` from ``confidence_source``; ``app_contains`` class / module →
+                   member (structural). Only when the model carries application code (``model.app``).
 =================  =========================================================================================
 """
 
@@ -257,6 +260,27 @@ class _Builder:
             if s.resolved_id and s.resolved_id in self.sg:
                 self.sg.add_edge(s.id, s.resolved_id, "resolves_to")
 
+    def app_graph(self) -> None:
+        """Application nodes and their SQL → app edges (§4.2, §10). Scanners resolve against the same
+        catalog, so an edge to an unknown SQL node only warns (never a phantom node)."""
+        app = self.m.app
+        if not app:
+            return
+        for n in sorted(app.nodes.values(), key=lambda n: n.id):
+            self.sg.add_node(n.id, n.kind, name=n.name, schema=None, language=n.language, file_path=n.file_path,
+                             source_file=n.file_path, start_line=n.start_line, end_line=n.end_line,
+                             signature=n.signature, parent=n.parent, framework_tags=set(n.framework_tags),
+                             class_role=n.class_role, app_flags=set(n.flags),
+                             unresolved_refs=list(n.unresolved_refs),
+                             needs_review=bool(n.flags & {"needs_review", "dynamic_unresolved"}))
+        for parent, child in sorted(app.contains):
+            if parent in self.sg and child in self.sg:
+                self.sg.add_edge(parent, child, "app_contains")
+        for r in sorted(app.refs.values(), key=lambda r: r.key):
+            attrs = {k: (set(v) if isinstance(v, (set, frozenset)) else v) for k, v in r.attrs.items()}
+            self._edge_or_unresolved(r.source, r.target, r.kind, r.target, weight=r.weight,
+                                     confidence_source=r.confidence_source, api=r.api, lines=set(r.lines), **attrs)
+
     def build(self) -> SpireGraph:
         self.entity_nodes()
         self.constraint_nodes()
@@ -264,6 +288,7 @@ class _Builder:
         self.ocol_nodes()
         self.lineage_edges()
         self.catalog_edges()
+        self.app_graph()
         self.sg.g.graph["database"] = self.cat.database
         self.sg.g.graph["warnings"] = list(self.warnings)
         return self.sg

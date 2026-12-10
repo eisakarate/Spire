@@ -18,14 +18,19 @@ from typing import Any, Iterator
 import networkx as nx
 
 ENTITY_KINDS = frozenset({"table", "column", "ocol", "temp"})
-PROGRAM_KINDS = frozenset({"view", "proc", "func", "trigger", "constraint"})
+APP_KINDS = frozenset({"cs_class", "cs_method", "py_module", "py_class", "py_function"})   # §10: application code
+PROGRAM_KINDS = frozenset({"view", "proc", "func", "trigger", "constraint"}) | APP_KINDS
 ALIAS_KINDS = frozenset({"synonym"})
 
 EDGE_KINDS = frozenset({
     "reads", "writes", "derives", "invokes", "exec_by", "produces", "computes", "schema_bound",
     "resolves_to", "references", "has_constraint", "has_column", "fires", "fk", "fk_rev",
+    "app_maps_entity", "app_reads", "app_writes", "app_calls_proc", "app_contains",
 })
-STRUCTURAL_EDGES = frozenset({"produces", "resolves_to", "has_constraint", "has_column", "fk", "fk_rev"})
+# app dependency edges always point SQL → app (§4.2); app_contains (class / module → member) is structural
+APP_EDGES = frozenset({"app_maps_entity", "app_reads", "app_writes", "app_calls_proc"})
+STRUCTURAL_EDGES = frozenset({"produces", "resolves_to", "has_constraint", "has_column", "fk", "fk_rev",
+                              "app_contains"})
 
 # §5.1 edge weights (the per-path product in impact scores)
 W_DEFAULT = 1.0
@@ -128,5 +133,5 @@ class SpireGraph:
         return out
 
 
-__all__ = ["ALIAS_KINDS", "EDGE_KINDS", "ENTITY_KINDS", "PROGRAM_KINDS", "STRUCTURAL_EDGES", "SpireGraph",
+__all__ = ["ALIAS_KINDS", "APP_EDGES", "APP_KINDS", "EDGE_KINDS", "ENTITY_KINDS", "PROGRAM_KINDS", "STRUCTURAL_EDGES", "SpireGraph",
            "W_DEFAULT", "W_WEAK", "W_WILDCARD", "partition_of"]

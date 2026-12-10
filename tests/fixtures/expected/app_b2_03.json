@@ -1,0 +1,81 @@
+{
+  "file": "03_rename_status.sql",
+  "source": "PLAN.md §10.6, event 03_rename_status",
+  "events": [
+    {
+      "index": 0,
+      "type": "RENAME_COLUMN",
+      "target": "column:dbo.orders.status",
+      "hops": {
+        "1": [
+          "cs_class:SpireSales.Data.Order",
+          "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync",
+          "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync",
+          "cs_method:SpireSales.Data.OrderRepository.CountShipped",
+          "py_class:order_service.Order",
+          "py_function:order_service.latest_status",
+          "py_function:order_service.open_orders",
+          "py_function:order_service.mark_shipped"
+        ],
+        "2": [
+          "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync",
+          "py_function:order_service.orders_by_status",
+          "py_function:order_service.refresh_rankings"
+        ]
+      },
+      "severity": {
+        "cs_class:SpireSales.Data.Order": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.CountShipped": "hard",
+        "py_class:order_service.Order": "hard",
+        "py_function:order_service.latest_status": "hard",
+        "py_function:order_service.open_orders": "hard",
+        "py_function:order_service.mark_shipped": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": "hard",
+        "py_function:order_service.orders_by_status": "hard",
+        "py_function:order_service.refresh_rankings": "hard"
+      },
+      "flags_required": {
+        "cs_class:SpireSales.Data.Order": ["mapped_column_missing"],
+        "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync": ["mapped_column_missing"],
+        "py_class:order_service.Order": ["mapped_column_missing"],
+        "py_function:order_service.latest_status": ["mapped_column_missing"]
+      },
+      "needs_review": [],
+      "upstream_kind": {
+        "cs_class:SpireSales.Data.Order": "schema",
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": "schema",
+        "py_function:order_service.refresh_rankings": "schema"
+      },
+      "causes_required": {
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": ["call"],
+        "py_function:order_service.orders_by_status": ["call"],
+        "py_function:order_service.refresh_rankings": ["call"]
+      },
+      "forbidden": [
+        "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync",
+        "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync",
+        "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync",
+        "py_function:order_service.search_customers",
+        "py_function:order_service.customer_report",
+        "py_class:order_service.OrderSummary",
+        "cs_class:SpireSales.Data.Customer"
+      ]
+    }
+  ],
+  "graph": {
+    "edges": [
+      ["app_maps_entity", "column:dbo.orders.status", "cs_class:SpireSales.Data.Order", 1.0],
+      ["app_reads", "column:dbo.orders.status", "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync", 1.0],
+      ["app_writes", "column:dbo.orders.status", "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync", 0.85],
+      ["app_reads", "column:dbo.orders.status", "cs_method:SpireSales.Data.OrderRepository.CountShipped", 0.85],
+      ["app_calls_proc", "proc:dbo.usp_processorderbatch", "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync", 1.0],
+      ["app_maps_entity", "column:dbo.orders.status", "py_class:order_service.Order", 1.0],
+      ["app_reads", "column:dbo.orders.status", "py_function:order_service.latest_status", 1.0],
+      ["app_calls_proc", "proc:dbo.usp_getordersbystatus", "py_function:order_service.orders_by_status", 0.85],
+      ["app_calls_proc", "proc:dbo.usp_refreshstatusranking", "py_function:order_service.refresh_rankings", 0.85]
+    ],
+    "absent": []
+  }
+}

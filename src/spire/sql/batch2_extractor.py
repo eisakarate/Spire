@@ -224,13 +224,16 @@ class _Extractor:
             elif isinstance(action, exp.ColumnDef):
                 col = action.name.lower()
                 dtype = type_of(action.args.get("kind"))
-                nullable = True
+                nullable, after = True, {}
                 for cc in action.args.get("constraints") or []:
                     if isinstance(cc.args.get("kind"), exp.NotNullColumnConstraint):
                         nullable = bool(cc.args["kind"].args.get("allow_null"))
+                    elif isinstance(cc.args.get("kind"), (exp.DefaultColumnConstraint,
+                                                          exp.GeneratedAsIdentityColumnConstraint)):
+                        after["has_default"] = True     # app inserts may omit it (§10.4)
                 exists = tkey is not None and self.cat.table(tkey).column(col) is not None
                 self.emit(batch, line, text, "ADD_COLUMN", tid, resolved=tkey is not None, via_synonym=syn,
-                          after={"column": col, "data_type": dtype, "nullable": nullable},
+                          after={"column": col, "data_type": dtype, "nullable": nullable, **after},
                           flags=["column_exists"] if exists else [], **part)
             elif isinstance(action, exp.AddConstraint):
                 self.warn(batch, line, "ADD CONSTRAINT has no downstream impact (not an event)")

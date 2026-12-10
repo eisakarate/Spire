@@ -1,0 +1,94 @@
+{
+  "file": "06_status_to_int.sql",
+  "source": "PLAN.md §10.6, event 06_status_to_int",
+  "events": [
+    {
+      "index": 0,
+      "type": "TYPE_CHANGE",
+      "target": "column:dbo.orders.status",
+      "hops": {
+        "1": [
+          "cs_class:SpireSales.Data.Order",
+          "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync",
+          "cs_method:SpireSales.Data.OrderRepository.CountShipped",
+          "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync",
+          "py_class:order_service.Order",
+          "py_function:order_service.latest_status",
+          "py_function:order_service.open_orders",
+          "py_function:order_service.mark_shipped"
+        ],
+        "2": [
+          "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync",
+          "py_function:order_service.refresh_rankings",
+          "py_function:order_service.orders_by_status",
+          "py_function:order_service.customer_report",
+          "py_class:order_service.OrderSummary"
+        ],
+        "3": [
+          "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync"
+        ]
+      },
+      "severity": {
+        "cs_class:SpireSales.Data.Order": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.CountShipped": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync": "hard",
+        "py_class:order_service.Order": "soft",
+        "py_function:order_service.latest_status": "soft",
+        "py_function:order_service.open_orders": "hard",
+        "py_function:order_service.mark_shipped": "hard",
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": "hard",
+        "py_function:order_service.refresh_rankings": "hard",
+        "py_function:order_service.orders_by_status": "soft",
+        "py_function:order_service.customer_report": "soft",
+        "py_class:order_service.OrderSummary": "soft",
+        "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync": "soft"
+      },
+      "flags_required": {
+        "cs_class:SpireSales.Data.Order": ["clr_type_mismatch", "nullable_mismatch"],
+        "cs_method:SpireSales.Data.OrderRepository.GetOpenOrdersAsync": ["clr_type_mismatch", "literal_type_conflict"],
+        "cs_method:SpireSales.Data.OrderRepository.CountShipped": ["literal_type_conflict"],
+        "cs_method:SpireSales.Data.OrderRepository.CloseOrderAsync": ["literal_type_conflict"],
+        "py_class:order_service.Order": ["orm_type_mismatch"],
+        "py_function:order_service.latest_status": ["orm_type_mismatch"],
+        "py_function:order_service.open_orders": ["literal_type_conflict"],
+        "py_function:order_service.mark_shipped": ["literal_type_conflict"],
+        "py_function:order_service.orders_by_status": ["result_set_type_change"]
+      },
+      "needs_review": [
+        "py_function:order_service.orders_by_status",
+        "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync"
+      ],
+      "upstream_kind": {
+        "cs_class:SpireSales.Data.Order": "schema",
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": "schema",
+        "py_function:order_service.orders_by_status": "schema",
+        "py_function:order_service.customer_report": "data",
+        "py_class:order_service.OrderSummary": "data",
+        "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync": "data"
+      },
+      "causes_required": {
+        "cs_method:SpireSales.Data.OrderRepository.ProcessBatchAsync": ["call"],
+        "py_function:order_service.refresh_rankings": ["call"]
+      },
+      "evidence": {
+        "cs_method:SpireSales.Data.OrderRepository.CountShipped": {"literal_type_conflict": [70]}
+      },
+      "forbidden": [
+        "cs_method:SpireSales.Data.OrderRepository.SearchCustomersAsync",
+        "cs_method:SpireSales.Data.OrderRepository.FindByCodeAsync",
+        "py_function:order_service.search_customers",
+        "cs_class:SpireSales.Data.Customer"
+      ]
+    }
+  ],
+  "graph": {
+    "edges": [
+      ["app_reads", "ocol:dbo.usp_getcustomerstatusreport.rs1.currentstatus", "cs_method:SpireSales.Data.OrderRepository.GetCurrentStatusAsync", 0.5],
+      ["app_reads", "ocol:dbo.usp_getordersbystatus.rs1.status", "py_function:order_service.orders_by_status", 0.5],
+      ["app_reads", "column:dbo.ordersummary.currentstatus", "py_function:order_service.customer_report", 0.85],
+      ["app_maps_entity", "column:dbo.ordersummary.currentstatus", "py_class:order_service.OrderSummary", 1.0]
+    ],
+    "absent": []
+  }
+}

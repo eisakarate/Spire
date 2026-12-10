@@ -11,6 +11,12 @@
   on everything its callees depend on, weighted ``CALL_DECAY`` per call level. Without it an orchestrating
   proc (``EXEC a; EXEC b``) only points at procs, which have little authority, and gets almost no hub score.
 
+- ``app_maps_entity``, ``app_reads``, ``app_writes``, ``app_calls_proc`` (SQL → app): reversed (app code
+  depends on the SQL object), **plus container closure** (§4.3): a ``cs_class`` with ``class_role``
+  repository / context / other, or a ``py_module``, also depends on everything its ``app_contains`` members
+  depend on, at weight 1.0, so a data-access repository earns hub score for every table its methods touch.
+  Without application files none of these edges exist and the view is unchanged.
+
 Other structural edges (``has_column``, table-level ``has_constraint``, ``produces``, ``resolves_to``,
 ``fk``, ``schema_bound`` — the latter duplicates ``reads``) are left out. Table authority adds its columns'
 authority; both vectors are normalized to max = 1.
@@ -29,11 +35,13 @@ import scipy.sparse as sp
 
 from spire.graph.model import SpireGraph
 
-REVERSED = frozenset({"reads", "references", "invokes", "derives", "computes", "fires", "exec_by", "has_constraint"})
+REVERSED = frozenset({"reads", "references", "invokes", "derives", "computes", "fires", "exec_by", "has_constraint",
+                      "app_maps_entity", "app_reads", "app_writes", "app_calls_proc"})
 KEPT = frozenset({"writes"})
 DEPENDENCY_KINDS = REVERSED | KEPT
 CALL_DECAY = 0.5
 CALL_DEPTH = 4
+CONTAINER_ROLES = frozenset({"repository", "context", "other"})
 
 
 # --- HITS ---------------------------------------------------------------------------------------------------
@@ -91,7 +99,28 @@ def dependency_edges(sg: SpireGraph, *, call_closure: bool = True) -> dict[tuple
                             put(caller, dep, w * factor)
                     nxt |= callees.get(c, set())
                 frontier, factor = nxt, factor * CALL_DECAY
+    _container_closure(sg, acc, put)
     return acc
+
+
+def _container_closure(sg: SpireGraph, acc: dict[tuple[str, str], float], put) -> None:
+    """A repository / context class or a Python module depends on its members' SQL dependencies (§4.3)."""
+    members: dict[str, list[str]] = {}
+    for parent, child, _ in sg.edges_of("app_contains"):
+        node = sg.node(parent)
+        if node["kind"] == "py_module" or (node["kind"] == "cs_class" and (node.get("class_role") or "other")
+                                           in CONTAINER_ROLES):
+            members.setdefault(parent, []).append(child)
+    if not members:
+        return
+    deps: dict[str, set[str]] = {}
+    for (a, b) in acc:
+        deps.setdefault(a, set()).add(b)
+    for parent, children in sorted(members.items()):
+        for child in sorted(children):
+            for dep in sorted(deps.get(child, ())):
+                if sg.node(dep).get("language") is None:   # SQL dependencies only
+                    put(parent, dep, 1.0)
 
 
 def dependency_view(sg: SpireGraph, *, call_closure: bool = True) -> tuple[sp.csr_matrix, list[str]]:
