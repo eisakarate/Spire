@@ -193,7 +193,17 @@ the static verdict stays visible. When Ollama is back, they resume on their own 
 15 s) or when you click **Resume audits**.
 
 The API is documented at <http://localhost:8000/docs>. Every view in the UI is backed by a JSON or
-server-sent-events endpoint under `/api/`.
+server-sent-events endpoint under `/api/`. Two endpoints prepare each blast radius for drawing:
+
+- `GET /api/events/{id}/graph-view` returns graph-ready nodes and edges. Every edge is labelled with how the
+  impact travels: the alias binding and line, the `EXEC` site, the writer of a data path, or the API and file
+  line in application code. The same view comes as Mermaid `flowchart` text, ready to paste into a PR. You can
+  filter by layer (T-SQL / C# / Python), path kind and severity, and optionally show the intermediate result-set
+  columns and staging columns.
+- `GET /api/events/{id}/vector-map` returns a 2D projection (PCA) of the radius's embeddings and their nearest
+  neighbours in the index, clustered with k-means. Objects outside the radius that sit very close to it are
+  flagged `semantic_only`: possible coupling with no visible dependency, such as duplicated logic or SQL built at
+  run time.
 
 ## Configuration
 
@@ -218,6 +228,7 @@ Settings are read from these sources, highest priority first:
 | Application languages | `SPIRE_CODE_LANGUAGES` | `csharp,python` |
 | Extra exclude globs (appended to the defaults) | `SPIRE_CODE_EXCLUDE` | none |
 | Largest application file scanned | `SPIRE_CODE_MAX_FILE_BYTES` | 2 MiB |
+| Vector-map coupling threshold (cosine) | `SPIRE_VECTOR_COUPLING` | 0.75 |
 
 Any other field can be set in nested form, for example `OLLAMA__QUEUE__HEALTH_POLL_S=30`.
 
@@ -238,6 +249,7 @@ but drops the collection.
 | `pytest` | parser, lineage, application-code scanners, graph, cascade, prompts, LLM client failure handling, API and static UI | nothing |
 | `pytest -m integration` | Qdrant semantic search | Qdrant on :6333 |
 | `pytest -m live` | real `qwen3:8b` audits of the golden cases | Ollama with both models |
+| `pytest -m mermaid` | renders the graph-view Mermaid text | the Mermaid CLI (`mmdc`) on PATH |
 | `pytest -m e2e` | the UI in headless Chromium | `pip install -e ".[e2e]"` and `python -m playwright install --only-shell chromium` |
 
 Tests whose service is unreachable are skipped. The expected results in
@@ -251,9 +263,9 @@ src/spire/
   sql/      batching (GO splitting), identifiers, catalog, symbol table and rewrites, lineage,
             functions, procedures, temp tables / variables, dynamic SQL, Batch 1 loader, Batch 2 extractor
   graph/    graph model and builder, HITS / Co-HITS ranking, projection, blockers, cascade
-  vector/   Ollama embedder, Qdrant store (hybrid search), in-memory fakes
+  vector/   Ollama embedder, Qdrant store (hybrid search), in-memory fakes, vector-map projection (PCA, k-means)
   llm/      Ollama client, payloads, preflight, prompt and slicer, streaming JSON, audit queue, auditor
-  api/      FastAPI app, SSE jobs, routes
+  api/      FastAPI app, SSE jobs, routes, graph view and Mermaid export
   static/   the web UI (HTML / CSS / JS, no build step)
   config.py settings      __main__.py  CLI
 scripts/setup_env.py      preflight, model pulls, warm-up

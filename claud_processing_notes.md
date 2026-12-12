@@ -12,6 +12,54 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-11 **M15 done.** Graph-view and vector-map API. Default suite 752 passed, `-m e2e` 9 passed; the new
+  `mermaid` marker (mmdc) is deselected by default and skips without the CLI.
+  - **`api/graph_view.py`**:
+    - **Visibility, not deletion.** Filters (`layers`, `severities`, `path_kinds`) decide which nodes are
+      visible. Edges are the consecutive *visible* nodes of every cascade path, collapsed over hidden ones, so
+      `layers=csharp` still links each C# node to the seed instead of leaving it orphaned. A collapsed edge
+      takes the strongest step kind (app > call > data > schema). The seed and blockers are always visible.
+      Via nodes (ocols, persisted columns, temps) appear only with `via=true`, and only when a visible radius
+      node follows them; they take that node's hop.
+    - **Step classification gotchas:**
+      - On a call path, the step from an output-param / result-set ocol into the caller is a `reads` edge (or no
+        edge at all for `INSERT … EXEC`), and must count as `call`. Without this, `processorderbatch →
+        runnightlybatch` showed up twice, once as schema.
+      - On ties the *last* step decides, so a schema label comes from the consumer's `resolved_refs` for the
+        final source.
+      - A call label prefers the direct `exec_by` edge between the collapsed endpoints (`EXEC line 101 · in
+        TRY`), so it does not depend on which path happened to be processed first.
+    - **Deduplication** is per `(source, target, path_kind)`. The best path is the node's minimum
+      `(hop, len, -weight)` path, collapsed the same way, so each step is a payload edge in unfiltered views.
+    - **Severity**: an LLM verdict wins (`pending_ollama` → pending), and `severity_source` says which.
+    - **Size**: impact for radius programs and app nodes, authority otherwise, then min-max normalized.
+    - **Mermaid**:
+      - Lanes `lane0..3`; node ids `n\d+` in payload order; at most 200 nodes (seed + blockers + top impact),
+        with a `%% truncated` comment.
+      - Escaping: `"`, `<` and `>` as entity codes. `#` only when it could start an entity (`#x;`): escaping
+        every `#` turned `C# Order` into `C#35; Order`.
+      - Tests run a structural validator (balanced subgraphs, declared endpoints, `linkStyle` ranges,
+        `class` → `classDef`) over 5 filter combinations.
+  - **`vector/projection.py`** (numpy only):
+    - PCA by SVD, each component flipped so its largest-absolute loading is positive;
+    - k-means++ with `default_rng(42)`, at most 100 iterations, on the full normalized vectors; empty clusters
+      re-seeded;
+    - `choose_k = clamp(round(sqrt(n/2)), 2, 6)`.
+  - **`build_vector_map`**:
+    - Members are the radius nodes, the blockers and the seed's table, in that order. Columns and constraints
+      have no points, so they are silently not members, rather than "missing".
+    - Neighbours come from `QdrantStore.neighbors()` (cosine, indexed points only, members excluded).
+    - Chunked objects use their L2-normalized mean vector. Coordinates are scaled to [-1, 1].
+    - On the fixtures, b2_06 has 44 points: 24 radius, 19 neighbours, plus the seed table; 5 clusters, e.g.
+      `dbo.orders · PROC`.
+    - With the hash embedder no neighbour reaches the 0.75 coupling threshold, so the tests check the rule, not
+      a count.
+  - **`AppState.vector_map`**:
+    - Cache key `(event, index_rev, related, limit, len(records))`. `index_rev` is bumped on ingest and backfill.
+    - Degraded cases all return 200 with `points: []` and a notice: index skipped or empty, Qdrant error, fewer
+      than 3 vectors. When only some vectors are missing, the notice reads "N objects have no embedding yet".
+  - **Config**: `vector_map` section (`coupling_threshold`, `related`, `limit`, `max_clusters`, `seed`); env
+    `SPIRE_VECTOR_COUPLING`; also added to `config/ollama.yaml`.
 - 2026-12-09 **M14 done.** App API, UI and docs. Default suite 728 passed; `-m e2e` 9 passed (new step 9).
   - **Ingest** (`routes_ingest.py`): Batch 1 accepts `.sql/.cs/.py` (415 otherwise; Batch 2 stays `.sql` only).
     App files keep their relative upload name as `file_path`; Python module ids walk up uploaded `__init__.py`

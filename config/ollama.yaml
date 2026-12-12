@@ -55,3 +55,10 @@ code:                           # application-code scanning (PLAN.md §10.1)
   languages: [csharp, python]
   max_file_bytes: 2097152       # larger files are skipped with a warning
   # exclude_globs: defaults are bin/, obj/, .venv*/, node_modules/, __pycache__/, Migrations/, migrations/
+
+vector_map:                     # blast-radius vector-proximity map (PLAN.md §11.2)
+  coupling_threshold: 0.75      # cosine to the nearest radius member that marks semantic_only coupling
+  related: 3                    # nearest neighbours added per radius member
+  limit: 150                    # points per map
+  max_clusters: 6
+  seed: 42

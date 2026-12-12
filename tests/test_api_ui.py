@@ -467,6 +467,307 @@ class TestAppApi:
             assert sql_part == {k: (v["hop"], v["severity"]) for k, v in sql_only.items()}, ev_id
 
 
+# --- D (M15): graph view + Mermaid (PLAN.md §11.1) ----------------------------------------------------------
+import re  # noqa: E402
+
+CURRENT_STATUS = "column:dbo.ordersummary.currentstatus"
+STATUS_REPORT = "proc:dbo.usp_getcustomerstatusreport"
+_M_NODE = re.compile(r'^(n\d+)(\[\(|\{\{|\{|>|\(\(|\(\[|\[)"([^"]*)"(\)\]|\}\}|\}|\]|\)\)|\]\))$')
+_M_LINK = re.compile(r'^(n\d+) (?:(?:--|-\.|==) "([^"]*)" )?(-->|\.->|==>|--x) (n\d+)$')
+
+
+def check_mermaid(text: str) -> dict:
+    """Structural check of the emitted Mermaid subset; returns the declared nodes and links."""
+    lines = [ln.strip() for ln in text.strip().split("\n")]
+    assert lines[0] == "flowchart LR"
+    depth, nodes, links, classdefs, styles, classes = 0, set(), [], set(), [], []
+    for ln in lines[1:]:
+        if not ln or ln.startswith("%%"):
+            continue
+        if ln.startswith("subgraph "):
+            assert re.fullmatch(r'subgraph lane\d\["[^"]+"\]', ln), ln
+            depth += 1
+        elif ln == "end":
+            depth -= 1
+            assert depth >= 0
+        elif ln.startswith("linkStyle "):
+            styles.append([int(i) for i in ln.split()[1].split(",")])
+        elif ln.startswith("classDef "):
+            classdefs.add(ln.split()[1])
+        elif ln.startswith("class "):
+            _, nid, cls = ln.split()
+            classes.append((nid, cls))
+        elif m := _M_LINK.match(ln):
+            links.append((m.group(1), m.group(4)))
+        else:
+            m = _M_NODE.match(ln)
+            assert m, f"unrecognized Mermaid line: {ln!r}"
+            nodes.add(m.group(1))
+    assert depth == 0
+    assert all(a in nodes and b in nodes for a, b in links), "link endpoint not declared"
+    assert all(0 <= i < len(links) for idx in styles for i in idx)
+    assert all(n in nodes and c in classdefs for n, c in classes)
+    return {"nodes": nodes, "links": links}
+
+
+def _gv(client, event=B2_06, **params):
+    r = client.get(f"/api/events/{event}/graph-view", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _edge(view, source, target):
+    found = [e for e in view["edges"] if e["source"] == source and e["target"] == target]
+    assert found, f"no edge {source} → {target}"
+    return found[0]
+
+
+class TestGraphView:
+    NODE_FIELDS = {"id", "label", "layer", "asset_kind", "hop", "severity", "severity_source", "is_seed",
+                   "is_blocker", "is_via", "impact_score", "hits_authority", "hits_hub", "size", "file_path",
+                   "start_line", "path_kind", "upstream_kind", "best_path"}
+
+    def test_b2_06_payload(self, app_api):
+        client, *_ = app_api
+        v = _gv(client)
+        ids = {n["id"] for n in v["nodes"]}
+        assert {n["layer"] for n in v["nodes"]} >= {"mutation", "tsql", "csharp", "python"}
+        assert all(e["source"] in ids and e["target"] in ids for e in v["edges"])
+        assert all(self.NODE_FIELDS <= set(n) for n in v["nodes"])
+        assert all(0.0 <= n["size"] <= 1.0 for n in v["nodes"])
+        seed = [n for n in v["nodes"] if n["is_seed"]]
+        assert [n["id"] for n in seed] == ["column:dbo.orders.status"] and seed[0]["hop"] == 0
+        blk = [e for e in v["edges"] if e["is_blocker"]]
+        assert len(blk) == 2 and {e["edge_kind"] for e in blk} == {"blocks"}
+        assert {e["target"] for e in blk} == {n["id"] for n in v["nodes"] if n["is_blocker"]}
+        radius = _nodes(client.get(f"/api/events/{B2_06}/blast-radius").json())
+        mine = {n["id"]: n["hop"] for n in v["nodes"] if not (n["is_seed"] or n["is_blocker"] or n["is_via"])}
+        assert mine == {k: r["hop"] for k, r in radius.items()}
+        assert v["counts"]["nodes"] == len(v["nodes"]) and v["counts"]["edges"] == len(v["edges"])
+        assert len({e["id"] for e in v["edges"]}) == len(v["edges"])
+
+    def test_path_kinds_and_labels(self, app_api):
+        client, *_ = app_api
+        v = _gv(client)
+        assert _edge(v, PROCESS, NIGHTLY)["path_kind"] == "call"
+        assert _edge(v, PROCESS, NIGHTLY)["label"] == "EXEC line 101 · in TRY"
+        assert "o.Status → dbo.orders.status" in _edge(v, "column:dbo.orders.status", REFRESH)["label"]
+        cs = _edge(v, "column:dbo.orders.status", COUNT_SHIPPED)
+        assert cs["path_kind"] == "app" and "OrderRepository.cs:70" in cs["label"]
+        assert _edge(v, "column:dbo.orders.status", MARK_SHIPPED)["path_kind"] == "app"
+        assert _edge(v, PROCESS, STATUS_REPORT)["path_kind"] == "data"      # collapsed through the column
+        via = _gv(client, via=True)
+        assert _edge(via, CURRENT_STATUS, STATUS_REPORT)["path_kind"] == "data"
+        assert _edge(via, PROCESS, CURRENT_STATUS)["path_kind"] == "data"
+        vn = next(n for n in via["nodes"] if n["id"] == CURRENT_STATUS)
+        assert vn["is_via"] and vn["hop"] == 2 and vn["severity"] == "none"
+        assert not any(n["is_via"] for n in v["nodes"])
+
+    def test_filters(self, app_api):
+        client, *_ = app_api
+        full = _gv(client)
+        cs = _gv(client, layers="csharp")
+        assert all(n["layer"] == "csharp" or n["is_seed"] or n["is_blocker"] for n in cs["nodes"])
+        assert any(n["layer"] == "csharp" for n in cs["nodes"])
+        assert all(e["source"] in {n["id"] for n in cs["nodes"]} for e in cs["edges"])
+        hard = _gv(client, severities="hard")
+        assert all(n["severity"] == "hard" or n["is_seed"] or n["is_blocker"] for n in hard["nodes"])
+        app = _gv(client, path_kinds="app")
+        assert app["edges"] and all(e["path_kind"] == "app" for e in app["edges"] if not e["is_blocker"])
+        for small in (cs, hard, app):
+            assert len(small["mermaid"]) < len(full["mermaid"])
+            assert small["counts"]["nodes"] < full["counts"]["nodes"]
+        assert cs["params"]["layers"] == ["csharp"]
+        r = client.get(f"/api/events/{B2_06}/graph-view", params={"layers": "java"})
+        assert r.status_code == 422 and "java" in r.json()["detail"]
+        assert client.get(f"/api/events/{B2_06}/graph-view", params={"severities": "fatal"}).status_code == 422
+        assert client.get("/api/events/nope:1/graph-view").status_code == 404
+
+    @pytest.mark.parametrize("params", [{}, {"via": True}, {"layers": "python"}, {"path_kinds": "call,data"}])
+    def test_best_paths(self, app_api, params):
+        client, *_ = app_api
+        v = _gv(client, **params)
+        seed = next(n["id"] for n in v["nodes"] if n["is_seed"])
+        pairs = {(e["source"], e["target"]) for e in v["edges"]}
+        for n in v["nodes"]:
+            bp = n["best_path"]
+            assert bp[0] == seed and bp[-1] == n["id"], n["id"]
+            if not params.get("path_kinds"):
+                assert all(step in pairs for step in zip(bp, bp[1:])), (n["id"], bp)
+
+    @pytest.mark.parametrize("params", [{}, {"via": True}, {"layers": "csharp"}, {"severities": "soft"},
+                                        {"path_kinds": "app"}])
+    def test_mermaid_valid(self, app_api, params):
+        client, *_ = app_api
+        v = _gv(client, **params)
+        m = check_mermaid(v["mermaid"])
+        assert len(m["nodes"]) == len(v["nodes"]) and len(m["links"]) == len(v["edges"])
+        assert "--x" in v["mermaid"] and "classDef hard" in v["mermaid"]
+
+    def test_mermaid_escaping_and_truncation(self):
+        from spire.api.graph_view import mermaid_text, to_mermaid
+
+        assert mermaid_text('say "hi" <b>#x;') == "say #quot;hi#quot; #lt;b#gt;#35;x;"
+        assert mermaid_text("C# Order") == "C# Order"
+        assert len(mermaid_text("x" * 100)) == 60
+        nodes = [{"id": "s", "label": "s", "layer": "mutation", "asset_kind": "column", "hop": 0, "severity": "none",
+                  "is_seed": True, "is_blocker": False, "impact_score": 0.0}]
+        nodes += [{"id": f"p{i}", "label": f"p{i}", "layer": "tsql", "asset_kind": "proc", "hop": 1,
+                   "severity": "soft", "is_seed": False, "is_blocker": False, "impact_score": i / 300}
+                  for i in range(250)]
+        text = to_mermaid({"nodes": nodes, "edges": [{"source": "s", "target": f"p{i}", "path_kind": "schema",
+                                                       "is_blocker": False, "label": ""} for i in range(250)]})
+        assert "%% truncated: 51 more nodes" in text
+        m = check_mermaid(text)
+        assert len(m["nodes"]) == 200 and len(m["links"]) == 199
+
+    def test_llm_verdict_wins(self, app_api):
+        client, *_ = app_api
+        assert _gv(client)["nodes"][3]["severity_source"] == "heuristic"
+        ev = sse_events(client, f"/api/events/{B2_06}/audit/{REFRESH}")
+        rec = next(d for n, d in ev if n == "verdict")
+        node = next(n for n in _gv(client)["nodes"] if n["id"] == REFRESH)
+        want = {"HARD_BREAK": "hard", "SOFT_IMPACT": "soft", "FALSE_POSITIVE": "false_positive"}
+        assert node["severity_source"] == "llm" and node["severity"] == want[rec["verdict"]["severity"]]
+
+    @pytest.mark.mermaid
+    def test_mmdc_renders(self, app_api, tmp_path):
+        import shutil
+        import subprocess
+
+        mmdc = shutil.which("mmdc")
+        if mmdc is None:
+            pytest.skip("Mermaid CLI (mmdc) not on PATH")
+        client, *_ = app_api
+        src = tmp_path / "radius.mmd"
+        src.write_bytes(_gv(client, via=True)["mermaid"].encode())
+        out = tmp_path / "radius.svg"
+        r = subprocess.run([mmdc, "-i", str(src), "-o", str(out)], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stderr
+        assert out.read_text(encoding="utf-8").lstrip().startswith("<svg")
+
+    def test_sql_only_workspace(self, loaded_api):
+        client, _ = loaded_api
+        v = _gv(client)
+        assert {n["layer"] for n in v["nodes"]} == {"mutation", "tsql"}
+        check_mermaid(v["mermaid"])
+
+
+# --- E (M15): vector map (PLAN.md §11.2) -----------------------------------------------------------------------
+def _vm(client, event=B2_06, **params):
+    r = client.get(f"/api/events/{event}/vector-map", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+class TestVectorMap:
+    def test_payload(self, app_api):
+        client, *_ = app_api
+        m = _vm(client)
+        assert set(m) >= {"event_id", "points", "clusters", "explained_variance", "missing", "notice"}
+        assert m["notice"] is None and m["missing"] == []
+        radius = _nodes(client.get(f"/api/events/{B2_06}/blast-radius").json())
+        pts = {p["node_id"]: p for p in m["points"]}
+        assert set(radius) <= set(pts)
+        assert all(pts[n]["in_radius"] and pts[n]["hop"] == radius[n]["hop"] for n in radius)
+        assert {p["node_id"] for p in m["points"] if p["in_radius"]} == set(radius)
+        assert pts["table:dbo.orders"]["role"] == "seed"
+        assert any(p["role"] == "neighbor" for p in m["points"])
+        assert {p["layer"] for p in m["points"]} >= {"tsql", "csharp", "python"}
+        for p in m["points"]:
+            assert -1.0 <= p["x"] <= 1.0 and -1.0 <= p["y"] <= 1.0
+            assert p["nearest_in_radius"] in radius and p["nearest_in_radius"] != p["node_id"]
+            assert p["semantic_only"] == (p["role"] == "neighbor" and p["similarity"] >= 0.75)
+        assert len(m["clusters"]) >= 2 and all(c["label"] for c in m["clusters"])
+        assert sum(c["size"] for c in m["clusters"]) == len(m["points"])
+        assert len(m["explained_variance"]) == 2 and m["explained_variance"][0] >= m["explained_variance"][1]
+
+    def test_deterministic_and_params(self, app_api):
+        client, *_ = app_api
+        a = _vm(client)
+        client.app.state.spire.ws.vector_maps.clear()
+        b = _vm(client)
+        assert [(p["node_id"], p["x"], p["y"], p["cluster"]) for p in a["points"]] == \
+               [(p["node_id"], p["x"], p["y"], p["cluster"]) for p in b["points"]]
+        none = _vm(client, related=0)
+        assert not any(p["role"] == "neighbor" for p in none["points"])
+        assert len(_vm(client, limit=10)["points"]) == 10
+        assert client.get(f"/api/events/{B2_06}/vector-map", params={"limit": 1}).status_code == 422
+        assert client.get("/api/events/nope:1/vector-map").status_code == 404
+
+    def test_coupling_threshold_setting(self, make_api):
+        from spire.config import load_settings
+
+        assert load_settings(env={"SPIRE_VECTOR_COUPLING": "0.5"}, dotenv_path=None).vector_map.coupling_threshold \
+            == 0.5
+
+    def test_offline_ingest_has_notice(self, make_api):
+        client, _ = make_api(online=False)
+        upload(client, 1, [*BATCH1, *APP_FILES])
+        upload(client, 2, [FULL])
+        m = _vm(client)
+        assert m["points"] == [] and "no embedding yet" in m["notice"] and m["missing"]
+
+    def test_empty_index_has_notice(self, app_api):
+        client, *_ = app_api
+        st = client.app.state.spire
+        st.ws.index = {"status": "skipped", "reason": "qdrant indexing disabled (dimension mismatch)"}
+        st.ws.vector_maps.clear()
+        m = _vm(client)
+        assert m["points"] == [] and "dimension mismatch" in m["notice"]
+
+    def test_small_radius_has_notice(self, app_api):
+        client, *_ = app_api
+        m = _vm(client, FULL_IDS[6])                        # DROP_CONSTRAINT: nothing indexed in the radius
+        assert m["points"] == [] and m["notice"]
+
+
+class TestProjection:
+    @staticmethod
+    def _blobs(n=20, dim=16, seed=0):
+        import numpy as np
+
+        rng = np.random.default_rng(seed)
+        a, b = np.zeros(dim), np.zeros(dim)
+        a[0], b[1] = 1.0, 1.0
+        return np.vstack([a + 0.05 * rng.standard_normal((n, dim)), b + 0.05 * rng.standard_normal((n, dim))])
+
+    def test_pca_separates_blobs_on_pc1(self):
+        import numpy as np
+
+        from spire.vector.projection import normalize, pca_2d
+
+        x = normalize(self._blobs())
+        coords, ratios = pca_2d(x)
+        assert coords.shape == (40, 2) and ratios[0] > 0.5 and ratios[0] >= ratios[1]
+        assert np.all(np.sign(coords[:20, 0]) == -np.sign(coords[20:, 0]))
+        # sign convention: each component's largest-absolute loading is positive → same picture after negation
+        coords2, _ = pca_2d(-x)
+        assert np.allclose(np.abs(coords2), np.abs(coords))
+        _, vt = np.linalg.svd(x - x.mean(0), full_matrices=False)[1:]
+        pc1 = vt[0] if vt[0][np.argmax(np.abs(vt[0]))] > 0 else -vt[0]
+        assert np.allclose(coords[:, 0], (x - x.mean(0)) @ pc1)
+
+    def test_kmeans_two_clusters_deterministic(self):
+        from spire.vector.projection import choose_k, kmeans, normalize
+
+        x = normalize(self._blobs())
+        l1, c1 = kmeans(x, 2, seed=42)
+        l2, _ = kmeans(x, 2, seed=42)
+        assert (l1 == l2).all() and c1.shape == (2, 16)
+        assert len(set(l1[:20])) == 1 and len(set(l1[20:])) == 1 and l1[0] != l1[20]
+        assert [choose_k(n) for n in (1, 2, 8, 50, 1000)] == [1, 2, 2, 5, 6]
+        assert kmeans(x[:1], 3)[0].tolist() == [0]
+
+    def test_mean_vector_normalized(self):
+        import numpy as np
+
+        from spire.vector.projection import mean_vector
+
+        v = mean_vector([[3.0, 0.0], [0.0, 4.0]])
+        assert np.isclose(np.linalg.norm(v), 1.0) and v[1] > v[0]
+
+
 # --- B: static UI ------------------------------------------------------------------------------------------
 STATIC = Path(__file__).resolve().parents[1] / "src" / "spire" / "static"
 LANDMARKS = [

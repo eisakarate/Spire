@@ -568,6 +568,52 @@ class QdrantStore:
                                        limit=limit * 3, with_payload=True)
         return self._dedupe(self._hit(p.payload, float(p.score), "semantic") for p in res.points)[:limit]
 
+    # -------------------------------------------------------------- vectors (vector map, §11.2)
+    def vectors(self, node_ids: Iterable[str]) -> tuple[dict[str, list[list[float]]], dict[str, dict[str, Any]], set[str]]:
+        """(node id → chunk vectors of its *indexed* points, node id → chunk-0 payload, ids whose points are
+        still ``pending_embeddings``). Ids without any point (columns, constraints) appear in neither."""
+        ids = sorted(set(node_ids))
+        vecs: dict[str, list[list[float]]] = {}
+        payloads: dict[str, dict[str, Any]] = {}
+        pending: set[str] = set()
+        if not ids:
+            return vecs, payloads, pending
+        cond = [models.FieldCondition(key="node_id", match=models.MatchAny(any=ids))]
+        for r in sorted(self.scroll(self._ws(cond), with_vectors=True),
+                        key=lambda r: (r.payload["node_id"], r.payload.get("chunk", 0))):
+            nid = r.payload["node_id"]
+            if r.payload.get("chunk", 0) == 0:
+                payloads[nid] = r.payload
+            if r.payload.get("embed_status") != INDEXED:
+                pending.add(nid)
+                continue
+            v = r.vector
+            if isinstance(v, dict):                      # named vectors: take the default (only) one
+                v = next(iter(v.values()), None)
+            if v is not None:
+                vecs.setdefault(nid, []).append(list(v))
+        for nid in pending:
+            vecs.pop(nid, None)
+        return vecs, payloads, pending
+
+    def neighbors(self, vector: list[float], *, limit: int, exclude: Iterable[str] = ()) -> list[tuple[str, float]]:
+        """Nearest indexed objects to ``vector`` (cosine), deduplicated over chunks, skipping ``exclude``."""
+        skip = set(exclude)
+        cond = [models.FieldCondition(key="embed_status", match=models.MatchValue(value=INDEXED))]
+        res = self.client.query_points(self.collection, query=vector, query_filter=self._ws(cond),
+                                       limit=limit * 3 + len(skip), with_payload=["node_id"])
+        out: list[tuple[str, float]] = []
+        seen: set[str] = set()
+        for pt in res.points:
+            nid = pt.payload["node_id"]
+            if nid in skip or nid in seen:
+                continue
+            seen.add(nid)
+            out.append((nid, float(pt.score)))
+            if len(out) >= limit:
+                break
+        return out
+
     async def search(self, query: str, *, mode: SearchMode = "hybrid", embedder: Embedder | None = None,
                      filters: SearchFilters | None = None, limit: int = 10) -> SearchResult:
         exact = self.exact(query, filters) if mode in ("hybrid", "exact") else []

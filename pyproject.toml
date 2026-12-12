@@ -43,10 +43,11 @@ testpaths = ["tests"]
 pythonpath = ["."]            # makes `scripts` importable in tests
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = '-m "not integration and not live and not e2e and not sqlserver"'
+addopts = '-m "not integration and not live and not e2e and not sqlserver and not mermaid"'
 markers = [
     "integration: needs a running Qdrant (qdrant-local container)",
     "live: needs a running Ollama with the configured models",
     "e2e: Playwright browser tests",
     "sqlserver: optional SQL Server ground-truth tests",
+    "mermaid: renders the graph-view Mermaid text with mmdc (Mermaid CLI on PATH)",
 ]

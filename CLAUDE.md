@@ -35,13 +35,14 @@ Windows with Git Bash or PowerShell; the virtualenv is `.venv`. Run tools throug
 .venv/Scripts/python -m pytest -m integration    # needs Qdrant on :6333
 .venv/Scripts/python -m pytest -m live           # needs Ollama + qwen3:8b + nomic-embed-text
 .venv/Scripts/python -m pytest -m e2e            # Playwright; needs the e2e extra + chromium headless shell
+.venv/Scripts/python -m pytest -m mermaid        # renders graph-view Mermaid with mmdc (skips without it)
 .venv/Scripts/python -m spire analyze tests/fixtures/batch1 -m tests/fixtures/batch2/06_status_to_int.sql
 .venv/Scripts/python -m spire analyze tests/fixtures/batch1 tests/fixtures/app -m tests/fixtures/batch2/06_status_to_int.sql
 .venv/Scripts/python -m scripts.setup_env [--pull-models] [--warmup] [--json]   # preflight, exit 0/1/2
 SPIRE_FAKE_SERVICES=1 .venv/Scripts/python -m uvicorn spire.api.app:app       # UI over fakes
 ```
 
-- `pyproject.toml` `addopts` deselects the `integration`, `live`, `e2e` and `sqlserver` markers. Tests whose
+- `pyproject.toml` `addopts` deselects the `integration`, `live`, `e2e`, `sqlserver` and `mermaid` markers. Tests whose
   service is unreachable skip themselves.
 - Set `PYTHONIOENCODING=utf-8` when printing output that contains `→`, `◆` and similar characters; the Windows
   console otherwise garbles or rejects them.
@@ -74,8 +75,9 @@ The pipeline, in the order the API's Batch 1 job runs it:
    - App kinds (`cs_class`, `cs_method`, `py_module`, `py_class`, `py_function`) sit in the program partition;
      `app_*` edges point SQL → app, and `app_contains` is structural only. `_AppPass` runs after the SQL BFS:
      app nodes are leaves with `path_kind="app"` and an `upstream_kind`.
-3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search), the Ollama embedder, and in-memory
-   fakes.
+3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search; `vectors()` / `neighbors()` for the
+   map), the Ollama embedder, and in-memory fakes. `projection` holds the numpy-only PCA (fixed sign
+   convention), seeded k-means++ and `build_vector_map` (PLAN.md §11.2).
 4. **`llm/`**: everything that talks to Ollama.
    - `ollama_client` is an async httpx client. `payloads` is **the only place request bodies are built**.
    - `preflight` holds the health, model and dimension checks.
@@ -90,6 +92,9 @@ The pipeline, in the order the API's Batch 1 job runs it:
    - `state.AppState` holds the services, the workspace and the audit records. `jobs` holds the replayable SSE
      jobs.
    - `routes_*` hold the routes.
+   - `graph_view` turns a `BlastRadius` into the `/graph-view` payload and its Mermaid text (§11.1). Filters hide
+     nodes and the path is **collapsed** over hidden ones, so filtered views stay connected and the Mermaid text
+     always matches the nodes / edges. `/blast-radius` is untouched by it.
    - The lifespan runs the preflight and the health poller in the background, so startup never waits on Ollama.
 6. **`static/`**: `index.html`, `styles.css`, `app.js`. These are plain files: no build step, no external URLs,
    and DOM built with `h()`, never `innerHTML` (a test enforces this). Syntax highlighting is the built-in

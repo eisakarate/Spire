@@ -232,10 +232,21 @@ class CodeSettings(_Strict):
         return [*self.exclude_globs, *self.extra_exclude_globs]
 
 
+class VectorMapSettings(_Strict):
+    """2D vector-proximity map of a blast radius (PLAN.md §11.2)."""
+
+    coupling_threshold: float = Field(default=0.75, ge=0.0, le=1.0)   # SPIRE_VECTOR_COUPLING
+    related: int = Field(default=3, ge=0, le=20)                       # nearest neighbours per member
+    limit: int = Field(default=150, ge=3, le=1000)                     # points per map
+    max_clusters: int = Field(default=6, ge=2, le=12)
+    seed: int = 42
+
+
 class AppSettings(_Strict):
     ollama: OllamaSettings = Field(default_factory=OllamaSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
     code: CodeSettings = Field(default_factory=CodeSettings)
+    vector_map: VectorMapSettings = Field(default_factory=VectorMapSettings)
 
     # populated by load_settings(); private attribute, excluded from validation/serialisation
     _provenance: dict[str, str] = PrivateAttr(default_factory=dict)
@@ -275,6 +286,7 @@ FLAT_ENV_ALIASES: dict[str, str] = {
     "SPIRE_CODE_EXCLUDE": "code.extra_exclude_globs",
     "SPIRE_CODE_LANGUAGES": "code.languages",
     "SPIRE_CODE_MAX_FILE_BYTES": "code.max_file_bytes",
+    "SPIRE_VECTOR_COUPLING": "vector_map.coupling_threshold",
 }
 _NESTED_PREFIXES = ("OLLAMA__", "QDRANT__")
 

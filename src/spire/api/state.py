@@ -44,6 +44,9 @@ from spire.vector.embedder import OllamaEmbedder
 from spire.vector.fake import fake_services_enabled
 from spire.vector.qdrant_store import DimensionMismatch, QdrantStore
 
+from spire.vector.projection import build_vector_map
+
+from .graph_view import graph_view, verdict_severity
 from .jobs import Job, JobManager
 
 log = logging.getLogger("spire.api")
@@ -82,6 +85,8 @@ class Workspace:
     b2: Batch2Result | None = None
     radii: dict[tuple, BlastRadius] = field(default_factory=dict)
     index: dict[str, Any] | None = None           # last IndexReport as a dict, plus the stage status
+    index_rev: int = 0                            # bumped on every (re)index / backfill: vector-map cache key
+    vector_maps: dict[tuple, dict[str, Any]] = field(default_factory=dict)
 
 
 class AppState:
@@ -165,6 +170,8 @@ class AppState:
         except Exception as e:  # noqa: BLE001 - stays pending; retried on the next transition
             log.warning("embedding backfill failed: %s", e)
             return 0
+        if n:
+            self.ws.index_rev += 1
         if self.ws.index is not None and n:
             self.ws.index.update(indexed=self.ws.index.get("indexed", 0) + n,
                                  pending=max(0, self.ws.index.get("pending", 0) - n), status="indexed")
@@ -260,6 +267,8 @@ class AppState:
         await job.emit("stage", {"stage": "embed", "status": "running" if emb else "skipped",
                                  **({} if emb else {"reason": self._embed_skip_reason()})})
         idx = await self._index(sg, model, emb)
+        self.ws.index_rev += 1
+        self.ws.vector_maps.clear()
         await job.emit("stage", {"stage": "index", **idx})
         return {"counts": self.ws.counts, "warnings": len(model.warnings), "index": idx}
 
@@ -343,6 +352,55 @@ class AppState:
                 rec = self.records.get((event_id, n["node_id"]))
                 n["audit"] = self._audit_badge(rec)
         return d
+
+    def graph_view(self, event_id: str, *, layers: list[str], path_kinds: list[str], severities: list[str],
+                   via: bool, **params: Any) -> dict[str, Any]:
+        """Graph-ready nodes / edges and Mermaid text of a blast radius (§11.1)."""
+        _, sg = self.require_batch1()
+        br = self.radius(event_id, **params)
+        view = graph_view(sg, br, lambda n: verdict_severity(self.records.get((event_id, n))), layers=layers,
+                          path_kinds=path_kinds, severities=severities, via=via)
+        view["params"] = {**br.params, "layers": layers, "path_kinds": path_kinds, "severities": severities,
+                          "via": via}
+        return view
+
+    def vector_map(self, event_id: str, *, related: int, limit: int) -> dict[str, Any]:
+        """2D projection of the radius and its semantic neighbours (§11.2). Always a payload: degraded cases
+        carry ``points: []`` and a ``notice``."""
+        br = self.radius(event_id)
+        cfg = self.settings.vector_map
+        key = (event_id, self.ws.index_rev, related, limit, len(self.records))
+        if key in self.ws.vector_maps:
+            return self.ws.vector_maps[key]
+        idx = self.ws.index or {}
+        if idx.get("status") == "skipped" or not idx.get("objects"):
+            why = idx.get("reason") or "nothing was indexed"
+            return {"event_id": event_id, "points": [], "clusters": [], "explained_variance": [0.0, 0.0],
+                    "missing": [], "notice": f"The vector index is empty ({why}): the map needs indexed objects."}
+        members: list[dict[str, Any]] = []
+        for imp in sorted(br.nodes.values(), key=lambda n: (n.hop, -n.impact, n.node_id)):
+            sev = verdict_severity(self.records.get((event_id, imp.node_id)))
+            members.append({"node_id": imp.node_id, "in_radius": True, "hop": imp.hop, "role": "radius",
+                            "severity": sev[0] if sev else imp.severity})
+        for b in br.blockers:
+            members.append({"node_id": b.node_id, "in_radius": False, "hop": 0, "role": "blocker",
+                            "severity": "blocker"})
+        target = br.event.target
+        kind, _, canon = target.partition(":")
+        seed_table = f"table:{canon.rsplit('.', 1)[0]}" if kind == "column" else target
+        if all(m["node_id"] != seed_table for m in members):
+            members.append({"node_id": seed_table, "in_radius": False, "hop": 0, "role": "seed", "severity": None})
+        try:
+            out = build_vector_map(event_id, members, self.store, related=related, limit=limit,
+                                   coupling_threshold=cfg.coupling_threshold, max_clusters=cfg.max_clusters,
+                                   seed=cfg.seed)
+        except Exception as e:  # noqa: BLE001 - Qdrant went away: the map degrades, the API does not fail
+            log.warning("vector map failed: %s", e)
+            return {"event_id": event_id, "points": [], "clusters": [], "explained_variance": [0.0, 0.0],
+                    "missing": [], "notice": f"The vector index is unavailable ({type(e).__name__})."}
+        out["params"] = {"related": related, "limit": limit, "coupling_threshold": cfg.coupling_threshold}
+        self.ws.vector_maps[key] = out
+        return out
 
     @staticmethod
     def _audit_badge(rec: AuditRecord | None) -> dict[str, Any] | None:
