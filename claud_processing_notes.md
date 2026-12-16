@@ -12,6 +12,43 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-16 **M16 done.** Graph and vector-map UI. Default suite 754 passed; `-m e2e` 11 passed (new steps
+  10–11), stable over repeated runs.
+  - **Licence decision (user): no SVG export.** `cytoscape-svg` 0.4.0 is GPLv3, while Spire and Cytoscape.js are
+    MIT. Only `cytoscape.min.js` 3.35.1 is vendored, via `npm pack --ignore-scripts` into a scratch dir.
+    PLAN.md §11 is updated: no `#export-svg`, PNG and Mermaid only. The manifest test now rejects GPL / AGPL
+    licenses.
+  - **Vendoring:**
+    - `MANIFEST.json` needed a `.gitignore` exception (`*.json` is ignored).
+    - `.gitattributes` `src/spire/static/vendor/** -text`: with `core.autocrlf=true`, a Windows checkout would
+      otherwise rewrite line endings and break the sha256.
+    - package-data gains `static/vendor/*`.
+    - The minified file only contains license and comment URLs; the offline regex (`src=/href="http`,
+      `fetch("http`, `import … from "http`, `url(http`, `XMLHttpRequest`, `WebSocket(`, `sendBeacon`) finds none.
+  - **UI:**
+    - `#cascade-tabs` (ARIA tabs with arrow keys); the Graph tab with toolbar, PNG export, Copy Mermaid and a
+      live summary; the Vector map with a cluster legend (click to focus) and hover text.
+    - Theme changes restyle both Cytoscape instances from the CSS variables.
+    - Data edges get a dash animation, except under `prefers-reduced-motion`.
+    - Blockers are always kept by the server; the "Blockers" chip filters them out on the client.
+  - **Layouts:**
+    - Swimlane: barycenter rows, pushed down to avoid overlap. A lane with more than 10 nodes wraps into
+      sub-columns: b2_06 Hop 1 has 18 nodes, and as one column it was unreadable.
+    - Radial: the seed at (0, 0), blockers on an inner ring, rings ordered by the circular mean of parent angles.
+  - **Inspector sync:** closing the inspector keeps the path highlight (the drawer covers most of the graph); a
+    second Esc clears it. Opening a card, then the Graph tab, highlights the same path.
+  - **M14 bug found in the screenshots:** highlighted code lost the spaces between adjacent tokens
+    (`awaitusingvar`). `.code-line` is `display: flex`, and flex layout drops whitespace-only text nodes between
+    items. The tokens now share one `span.code-text`, and E2E step 9 asserts line 66 verbatim.
+  - **E2E gotchas (real mouse clicks on canvas nodes, `_click_cy_node`):**
+    - A late re-render, when two filter changes each refetch, moved nodes after the click position was read. The
+      app now exposes `window.__spire.graphBusy`, and the test waits for it.
+    - Immediately after `cy.center()` the click hit nothing (no `tapstart` at all). Waiting two animation frames
+      fixes it: hit-testing uses the last rendered frame.
+    - Two red herrings: `renderer().containerBB` holds page coordinates, not stale viewport ones, and
+      `scrollingPage` only blocks wheel zoom.
+  - The fixture `ui_server` run shows 1 `semantic_only` point with hash embeddings: the M15 note's "none"
+    applied to the API fixture's index.
 - 2026-12-11 **M15 done.** Graph-view and vector-map API. Default suite 752 passed, `-m e2e` 9 passed; the new
   `mermaid` marker (mmdc) is deselected by default and skips without the CLI.
   - **`api/graph_view.py`**:

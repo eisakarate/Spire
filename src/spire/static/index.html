@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spire</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/vendor/cytoscape.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -157,6 +158,15 @@
           </form>
           <div id="blocker-strip" class="strip strip-blocker" aria-label="Blockers"></div>
           <div id="info-strip" class="strip strip-info" aria-label="Info"></div>
+          <div id="cascade-tabs" class="tabs" role="tablist" aria-label="Cascade views">
+            <button type="button" role="tab" id="tab-cards" class="tab" data-tab="cards" aria-selected="true"
+                    aria-controls="cards-view">Cards</button>
+            <button type="button" role="tab" id="tab-graph" class="tab" data-tab="graph" aria-selected="false"
+                    aria-controls="graph-view" tabindex="-1">Graph</button>
+            <button type="button" role="tab" id="tab-vector" class="tab" data-tab="vector" aria-selected="false"
+                    aria-controls="vector-map" tabindex="-1">Vector map</button>
+          </div>
+          <div id="cards-view" role="tabpanel" aria-labelledby="tab-cards">
           <div class="hops">
             <section class="hop-col" aria-labelledby="hop-1-title">
               <h3 id="hop-1-title">Hop 1</h3>
@@ -171,6 +181,58 @@
               <div id="hop-3" class="hop-cards"></div>
             </section>
           </div>
+          </div>
+          <section id="graph-view" role="tabpanel" aria-labelledby="tab-graph" hidden>
+            <form id="graph-toolbar" class="toolbar" aria-label="Graph options">
+              <div class="seg" role="group" aria-label="Layout">
+                <button type="button" id="layout-swimlane" class="btn" data-layout="swimlane" aria-pressed="true">Swimlane</button>
+                <button type="button" id="layout-radial" class="btn" data-layout="radial" aria-pressed="false">Radial</button>
+                <label title="Run a force layout from the current positions"><input type="checkbox" id="graph-relax"> Relax</label>
+              </div>
+              <fieldset id="graph-layers" class="chips">
+                <legend>Layers</legend>
+                <label><input type="checkbox" value="tsql" checked> T-SQL</label>
+                <label><input type="checkbox" value="csharp" checked> C#</label>
+                <label><input type="checkbox" value="python" checked> Python</label>
+              </fieldset>
+              <fieldset id="graph-kinds" class="chips">
+                <legend>Paths</legend>
+                <label><input type="checkbox" value="schema" checked> schema</label>
+                <label><input type="checkbox" value="data" checked> data</label>
+                <label><input type="checkbox" value="call" checked> call</label>
+                <label><input type="checkbox" value="app" checked> app</label>
+              </fieldset>
+              <fieldset id="graph-sevs" class="chips">
+                <legend>Severity</legend>
+                <label><input type="checkbox" value="blocker" checked> Blockers</label>
+                <label><input type="checkbox" value="hard" checked> Hard break</label>
+                <label><input type="checkbox" value="soft" checked> Soft impact</label>
+                <label><input type="checkbox" value="false_positive,pending" checked> False positive &amp; pending</label>
+              </fieldset>
+              <label>Max hops <input type="range" id="graph-hops" min="1" max="6" value="4">
+                <output id="graph-hops-value" for="graph-hops">4</output></label>
+              <label><input type="checkbox" id="graph-via"> Via nodes</label>
+              <span class="spacer"></span>
+              <button type="button" id="export-png" class="btn">Export PNG</button>
+              <button type="button" id="copy-mermaid" class="btn">Copy Mermaid</button>
+            </form>
+            <p id="graph-summary" class="muted" aria-live="polite"></p>
+            <div id="graph-canvas" class="graph-canvas" role="img" aria-label="Blast-radius dependency graph"></div>
+          </section>
+          <section id="vector-map" role="tabpanel" aria-labelledby="tab-vector" hidden>
+            <p id="vector-notice" class="notice" hidden></p>
+            <div class="vector-layout">
+              <div id="vector-canvas" class="graph-canvas" role="img"
+                   aria-label="Vector proximity map of the blast radius"></div>
+              <div class="vector-side">
+                <h4>Clusters</h4>
+                <ul id="vector-legend" class="cluster-legend"></ul>
+                <p class="muted vector-key"><span class="halo-key"></span> in the blast radius ·
+                  <span class="coupling-key"></span> semantic coupling (no dependency)</p>
+              </div>
+            </div>
+            <p id="vector-summary" class="muted" aria-live="polite"></p>
+          </section>
         </div>
       </div>
 

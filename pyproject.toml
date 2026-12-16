@@ -36,7 +36,7 @@ where = ["src"]
 include = ["spire*"]          # the frozen research prototype lives in archive/prototype
 
 [tool.setuptools.package-data]
-spire = ["static/*"]
+spire = ["static/*", "static/vendor/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

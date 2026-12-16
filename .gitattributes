@@ -1,0 +1,2 @@
+# vendored libraries are hashed in MANIFEST.json: never convert their line endings
+src/spire/static/vendor/** -text

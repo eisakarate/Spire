@@ -186,6 +186,21 @@ Open <http://localhost:8000>. The UI has three views:
 
   Application cards carry a `C#` or `Py` badge and the ‹› path icon.
 
+  The Cascade view has three tabs:
+  - **Cards** are the Hop 1 / 2 / 3+ columns.
+  - **Graph** draws the blast radius as a dependency graph:
+    - Layouts: *Swimlane* (the change, then one lane per hop, with blockers under the change) or *Radial* (the
+      change in the centre, one ring per hop).
+    - Shapes show the object kind and colours show the severity. Solid lines are schema paths, dashed lines
+      data, dotted lines calls, and bold lines application code.
+    - Filter by layer, path kind, severity and hop count, or show the intermediate columns.
+    - Click a node to open it in the inspector and highlight its path from the change; press Esc twice to clear
+      the highlight.
+    - Export a PNG, or copy the graph as a Mermaid flowchart.
+  - **Vector map** places the radius and its nearest neighbours by embedding similarity:
+    - clusters are labelled by table and object type, and you can click one to focus it;
+    - a halo marks objects in the radius;
+    - a dashed ring marks semantic coupling without a dependency.
   **Audit all** queues every card, nearest and most central first.
 
 The header shows the Ollama and Qdrant status. If Ollama goes away, audits are parked as **Pending Ollama** and
@@ -266,7 +281,7 @@ src/spire/
   vector/   Ollama embedder, Qdrant store (hybrid search), in-memory fakes, vector-map projection (PCA, k-means)
   llm/      Ollama client, payloads, preflight, prompt and slicer, streaming JSON, audit queue, auditor
   api/      FastAPI app, SSE jobs, routes, graph view and Mermaid export
-  static/   the web UI (HTML / CSS / JS, no build step)
+  static/   the web UI (HTML / CSS / JS, no build step); vendor/ holds Cytoscape.js (MIT, pinned, hashed)
   config.py settings      __main__.py  CLI
 scripts/setup_env.py      preflight, model pulls, warm-up
 config/ollama.yaml        default settings

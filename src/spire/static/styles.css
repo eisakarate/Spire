@@ -410,3 +410,34 @@ meter { width: 120px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ------------------------------------------------------------------ cascade tabs: Cards | Graph | Vector map */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 10px 0 12px; }
+.tab { background: transparent; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0;
+  padding: 6px 14px; color: var(--muted); font: inherit; cursor: pointer; margin-bottom: -1px; }
+.tab:hover { color: var(--text); }
+.tab[aria-selected="true"] { background: var(--surface); border-color: var(--border); color: var(--text);
+  font-weight: 600; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px; margin-bottom: 6px; }
+.toolbar .spacer { flex: 1; }
+.seg { display: inline-flex; align-items: center; gap: 4px; }
+.seg .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.chips { display: inline-flex; flex-wrap: wrap; align-items: center; }
+.chips legend { font-size: 11px; color: var(--muted); }
+#graph-hops { vertical-align: middle; width: 90px; }
+.graph-canvas { height: 560px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+  position: relative; overflow: hidden; }
+.vector-layout { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 12px; }
+.vector-side h4 { margin: 0 0 6px; }
+.cluster-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.cluster-legend button { width: 100%; text-align: left; font: inherit; font-size: 13px; padding: 4px 8px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
+.cluster-legend button[aria-pressed="true"] { border-color: var(--accent); background: var(--info-bg); }
+.cluster-legend .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px;
+  vertical-align: middle; }
+.vector-key { font-size: 12px; }
+.halo-key, .coupling-key { display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+  vertical-align: middle; }
+.halo-key { background: var(--accent); opacity: .35; }
+.coupling-key { border: 2px dashed var(--soft); }
+@media (max-width: 900px) { .vector-layout { grid-template-columns: 1fr; } }

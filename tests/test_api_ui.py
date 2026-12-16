@@ -780,6 +780,10 @@ LANDMARKS = [
     # M14: application code
     "folder-batch1", "pick-folder-batch1", "search-languages", "app-fix-box", "app-fix-title", "app-fix",
     "copy-app-fix", "app-fix-caution",
+    # M16: graph and vector map
+    "cascade-tabs", "cards-view", "graph-view", "graph-toolbar", "graph-canvas", "graph-summary", "vector-map",
+    "vector-canvas", "vector-legend", "vector-notice", "export-png", "copy-mermaid", "graph-layers", "graph-kinds",
+    "graph-sevs", "graph-hops", "graph-via", "layout-swimlane", "layout-radial",
 ]
 
 
@@ -821,8 +825,39 @@ class TestStaticUI:
             text = (STATIC / name).read_text(encoding="utf-8")
             assert not re.search(r"https?://|//cdn|@import|url\(", text), name
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        assert re.findall(r'<script[^>]*src="([^"]+)"', html) == ["/static/app.js"]
+        assert re.findall(r'<script[^>]*src="([^"]+)"', html) == ["/static/vendor/cytoscape.min.js", "/static/app.js"]
         assert re.findall(r'<link[^>]*href="([^"]+)"', html) == ["/static/styles.css"]
+
+    NETWORK = re.compile(r"""//cdn|src=["']https?:|href=["']https?:|fetch\(\s*["'`]https?:|import[^;\n]*from\s*["']https?:|"""
+                         r"""url\(\s*["']?https?:|XMLHttpRequest|WebSocket\(|sendBeacon""")
+
+    def test_vendor_manifest_and_offline(self):
+        """Every file under static/vendor is listed in MANIFEST.json with a matching sha256 and an existing license
+        file, nothing in static/ or vendor/ reaches the network (XML namespace strings and license text excepted),
+        and the vendored files are stored byte-for-byte (.gitattributes ``-text``)."""
+        import hashlib
+
+        vendor = STATIC / "vendor"
+        man = json.loads((vendor / "MANIFEST.json").read_text(encoding="utf-8"))
+        listed = {f["file"]: f for f in man["files"]}
+        licenses = {f["license_file"] for f in man["files"]}
+        on_disk = {p.name for p in vendor.iterdir()} - {"MANIFEST.json"} - licenses
+        assert on_disk == set(listed), "unlisted or missing vendor files"
+        for name, f in listed.items():
+            assert hashlib.sha256((vendor / name).read_bytes()).hexdigest() == f["sha256"], name
+            assert (vendor / f["license_file"]).is_file() and f["license"] and f["version"]
+            assert not f["license"].upper().startswith(("GPL", "AGPL", "GNU")), f"{name}: copyleft license"
+        for path in [*STATIC.glob("*.*"), *(vendor / n for n in listed)]:
+            text = path.read_text(encoding="utf-8")
+            assert not self.NETWORK.search(text), path.name
+        attrs = (STATIC.parents[2] / ".gitattributes").read_text(encoding="utf-8")
+        assert "src/spire/static/vendor/** -text" in attrs
+
+    def test_vendor_files_served(self, make_api):
+        client, _ = make_api(preflight=False)
+        r = client.get("/static/vendor/cytoscape.min.js")
+        assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+        assert r.content == (STATIC / "vendor" / "cytoscape.min.js").read_bytes()
 
     def test_script_calls_existing_routes(self, make_api):
         """Every ``/api/...`` path literal in app.js matches a route of the app (template parts as wildcards)."""
@@ -897,6 +932,20 @@ def ui(ui_server):
         page.wait_for_selector("body[data-ready=true]")
         yield page, fake, case, errors
         browser.close()
+
+
+def _click_cy_node(page, canvas: str, which: str, node_id: str) -> None:
+    """A real mouse click on a Cytoscape node: wait for in-flight graph requests (a late re-render would move
+    it), scroll the canvas into view, centre the node, and let Cytoscape render twice (its hit-testing uses the
+    element caches of the last rendered frame), then click."""
+    page.wait_for_function("!window.__spire.graphBusy")
+    page.locator(canvas).scroll_into_view_if_needed()
+    page.evaluate(f"(() => {{ const cy = window.__spire.{which}; cy.center(cy.$id({json.dumps(node_id)})); }})()")
+    page.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    box = page.locator(canvas).bounding_box()
+    rp = page.evaluate(f"window.__spire.{which}.$id({json.dumps(node_id)}).renderedPosition()")
+    assert 0 <= rp["x"] <= box["width"] and 0 <= rp["y"] <= box["height"], (rp, box)
+    page.mouse.click(box["x"] + rp["x"], box["y"] + rp["y"])
 
 
 def _card(page, hop: int, node: str):
@@ -1078,6 +1127,8 @@ class TestBrowserE2E:
         expect(where).to_be_visible()
         expect(where).to_contain_text("WHERE o.Status = 'Shipped'")
         expect(page.locator("#source-pane")).to_have_attribute("data-lang", "csharp")
+        line_66 = page.locator('#source-pane .code-line[data-line="66"] .code-text').inner_text()
+        assert line_66.strip() == "using var conn = new SqlConnection(_connectionString);"   # spaces between tokens
         kws = page.locator("#source-pane .tok-kw").all_inner_texts()
         assert {"public", "int", "using", "new", "return"} <= set(kws)
         expect(page.locator("#source-pane .tok-str").first).to_be_visible()
@@ -1092,4 +1143,102 @@ class TestBrowserE2E:
         expect(page.locator("#node-card .facts")).to_contain_text("app/python/order_service.py")
         expect(page.locator("#node-card .facts")).to_contain_text("order_service")
         page.uncheck('#search-languages input[value="python"]')
+        assert errors == []
+
+    def test_10_graph_tab(self, ui):
+        """Graph tab on b2_06 with the app fixtures: layers, filters, inspector sync, radial, PNG and Mermaid."""
+        from playwright.sync_api import expect
+
+        page, _, _, errors = ui
+        page.click('.nav-tab[data-view="cascade"]')
+        page.click(f'.event-item[data-event="{B2_06}"]')
+        page.click("#tab-graph")
+        expect(page.locator("#graph-view")).to_be_visible()
+        expect(page.locator("#cards-view")).to_be_hidden()
+        expect(page.locator("#graph-summary")).to_contain_text("nodes", timeout=10_000)
+        layers = lambda: set(page.evaluate("window.__spire.graph.nodes('[layer]').map(n => n.data('layer'))"))  # noqa: E731
+        assert layers() >= {"mutation", "tsql", "csharp", "python"}
+        assert page.evaluate("window.__spire.graph.nodes('.lane').length") >= 3      # lane headers
+        summary = page.locator("#graph-summary").inner_text()
+        assert "2 blockers" in summary and "C#" in summary and "Python" in summary
+
+        page.uncheck('#graph-layers input[value="csharp"]')
+        page.wait_for_function("!window.__spire.graph.nodes().some(n => n.id().startsWith('cs_'))")
+        assert "csharp" not in layers() and "python" in layers()
+        page.check('#graph-layers input[value="csharp"]')
+        page.wait_for_function("window.__spire.graph.nodes().some(n => n.id().startsWith('cs_'))")
+
+        for v in ("soft", "false_positive,pending"):
+            page.uncheck(f'#graph-sevs input[value="{v}"]')
+        page.wait_for_function("window.__spire.graph.nodes('[severity=\"soft\"]').length === 0")
+        sevs = page.evaluate("window.__spire.graph.nodes('[layer]').map(n => [n.data('severity'), "
+                             "n.data('is_seed'), n.data('is_blocker')])")
+        assert all(sev == "hard" or seed or blk for sev, seed, blk in sevs)
+        assert sum(1 for _, _, blk in sevs if blk) == 2
+        for v in ("soft", "false_positive,pending"):
+            page.check(f'#graph-sevs input[value="{v}"]')
+        page.wait_for_function("window.__spire.graph.nodes('[severity=\"soft\"]').length > 0")
+
+        # click CountShipped on the canvas: the inspector opens on it and its best path is highlighted
+        _click_cy_node(page, "#graph-canvas", "graph", COUNT_SHIPPED)
+        expect(page.locator("#inspector")).to_be_visible()
+        expect(page.locator("#inspector-title")).to_contain_text("CountShipped")
+        on_path = page.evaluate("window.__spire.graph.elements('.on-path').map(e => e.id())")
+        best = page.evaluate(f"window.__spire.graph.$id('{COUNT_SHIPPED}').data('best_path')")
+        assert best[0] == "column:dbo.orders.status" and best[-1] == COUNT_SHIPPED
+        assert set(best) <= set(on_path) and any(i.startswith("e") for i in on_path)
+        assert page.evaluate("window.__spire.graph.nodes('.dimmed').length") > 0
+        page.keyboard.press("Escape")                       # closes the inspector; the path stays highlighted
+        expect(page.locator("#inspector")).to_be_hidden()
+        assert page.evaluate("window.__spire.graph.elements('.on-path').length") == len(on_path)
+        page.keyboard.press("Escape")                       # a second Esc clears the highlight
+        assert page.evaluate("window.__spire.graph.elements('.on-path, .dimmed').length") == 0
+
+        page.click("#layout-radial")
+        expect(page.locator("#layout-radial")).to_have_attribute("aria-pressed", "true")
+        seed = page.evaluate("window.__spire.graph.$id('column:dbo.orders.status').position()")
+        assert abs(seed["x"]) < 1e-6 and abs(seed["y"]) < 1e-6
+        assert page.evaluate("window.__spire.graph.nodes('.lane').length") == 0
+        page.click("#layout-swimlane")
+
+        with page.expect_download() as dl:
+            page.click("#export-png")
+        path = dl.value.path()
+        assert dl.value.suggested_filename == "spire-00_full_migration-25-blast-radius.png"
+        assert Path(path).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        page.click("#copy-mermaid")
+        expect(page.locator("#copy-mermaid")).to_have_text("Copied")
+        assert page.evaluate("navigator.clipboard.readText()").startswith("flowchart LR")
+        expect(page.locator("#copy-mermaid")).to_have_text("Copy Mermaid", timeout=5_000)
+
+        page.check("#graph-via")
+        page.wait_for_function("window.__spire.graph.nodes('.via').length > 0")
+        page.uncheck("#graph-via")
+        assert errors == []
+
+    def test_11_vector_map_tab(self, ui):
+        from playwright.sync_api import expect
+
+        page, _, _, errors = ui
+        page.click("#tab-vector")
+        expect(page.locator("#vector-map")).to_be_visible()
+        expect(page.locator("#vector-legend button").first).to_be_visible(timeout=10_000)
+        m = page.evaluate("window.__spire.vectorView")
+        assert m["points"] and m["notice"] is None
+        n_points = page.evaluate("window.__spire.vectorMap.nodes().length")
+        halos = page.evaluate("window.__spire.vectorMap.nodes('.in-radius').length")
+        assert n_points == len(m["points"]) and halos == sum(p["in_radius"] for p in m["points"]) > 0
+        expect(page.locator("#vector-summary")).to_contain_text("in the blast radius")
+        first = page.locator("#vector-legend button").first
+        first.click()
+        expect(first).to_have_attribute("aria-pressed", "true")
+        assert page.evaluate("window.__spire.vectorMap.nodes('.dimmed').length") > 0
+        first.click()
+        assert page.evaluate("window.__spire.vectorMap.nodes('.dimmed').length") == 0
+        target = next(p for p in m["points"] if p["in_radius"])
+        _click_cy_node(page, "#vector-canvas", "vectorMap", target["node_id"])
+        expect(page.locator("#inspector")).to_be_visible()
+        page.keyboard.press("Escape")
+        page.click("#tab-cards")
+        expect(page.locator("#cards-view")).to_be_visible()
         assert errors == []

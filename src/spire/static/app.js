@@ -138,7 +138,9 @@
       const next = cur === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = next;
       localStorage.setItem("spire-theme", next);
+      restyleGraphs();
     });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => restyleGraphs());
   }
 
   // ------------------------------------------------------------------ health
@@ -489,8 +491,10 @@
       const cls = ["code-line", b ? "hl-ref" : "", aff.has(ln.n) ? "hl-affected" : ""].filter(Boolean).join(" ");
       const title = b ? b.map((x) => `${x.text} → ${x.binds_to.map(short).join(", ")}`
         + (x.clause ? ` (${x.clause})` : "")).join("\n") : null;
+      // the tokens share one span: .code-line is a flex box, which would drop whitespace-only text between items
       return h("div", { class: cls, "data-line": ln.n, title }, h("span", { class: "ln" }, ln.n),
-        (toks[i] || []).map((t) => (t.cls ? h("span", { class: t.cls }, t.text) : t.text)));
+        h("span", { class: "code-text" },
+          (toks[i] || []).map((t) => (t.cls ? h("span", { class: t.cls }, t.text) : t.text))));
     }));
   }
 
@@ -586,6 +590,7 @@
     for (const id of ["#blocker-strip", "#info-strip", "#hop-1", "#hop-2", "#hop-3"]) $(id).replaceChildren();
     closeInspector();
     updateAuditButtons();
+    invalidateGraphs();
   }
 
   async function loadEvents() {
@@ -622,6 +627,7 @@
     state.cards.clear();
     $("#audit-progress").textContent = "";
     loadRadius();
+    invalidateGraphs();
   }
 
   function describe(side) {
@@ -819,6 +825,435 @@
     }
   }
 
+  // ------------------------------------------------------------------ graph + vector map (PLAN.md §11.3)
+  // Cytoscape.js is vendored under /static/vendor (no network). Layouts are computed here and applied as
+  // "preset", so the same radius always draws the same picture.
+  const graph = {
+    tab: "cards", cy: null, view: null, layout: "swimlane", loadedFor: null,
+    vcy: null, vmap: null, vLoadedFor: null, cluster: null, dash: 0, dashTimer: null, seq: 0, busy: 0,
+  };
+  window.__spire = {
+    get graph() { return graph.cy; },
+    get vectorMap() { return graph.vcy; },
+    get graphView() { return graph.view; },
+    get vectorView() { return graph.vmap; },
+    get graphBusy() { return graph.busy > 0; },       // a graph-view / vector-map request is in flight
+  };
+  const SHAPE = {
+    table: "barrel", column: "barrel", ocol: "barrel", temp: "barrel", view: "diamond", func: "diamond",
+    proc: "hexagon", trigger: "hexagon", constraint: "tag", synonym: "round-tag",
+    cs_class: "round-rectangle", cs_method: "round-rectangle",
+    py_module: "ellipse", py_class: "ellipse", py_function: "ellipse",
+  };
+  const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  function nodeLabel(n) {
+    const base = n.label || short(n.id);
+    if (LANG_BADGE[n.layer]) return `${LANG_BADGE[n.layer]} ${base.split(".").slice(-2).join(".")}`;
+    return base;
+  }
+
+  function baseStyle() {
+    const c = {};
+    for (const k of ["surface", "surface-2", "border", "text", "muted", "accent", "info-bg", "hard", "hard-bg",
+      "soft", "soft-bg", "fp", "fp-bg", "pending", "pending-bg", "pk-schema", "pk-data", "pk-call", "pk-app",
+      "info", "lang-cs", "lang-py"]) c[k] = cssVar(`--${k}`);
+    return [c, [
+      { selector: "node", style: {
+        shape: "data(shape)", width: "data(px)", height: "data(px)", label: "data(display)",
+        "background-color": c["surface-2"], "border-width": 2, "border-color": c.border,
+        color: c.text, "font-size": 10, "text-valign": "bottom", "text-margin-y": 4, "text-wrap": "ellipsis",
+        "text-max-width": 150, "text-background-color": c.surface, "text-background-opacity": 0.75,
+        "text-background-padding": 1, "transition-property": "opacity", "transition-duration": 0 } },
+      { selector: 'node[severity="hard"]', style: { "background-color": c["hard-bg"], "border-color": c.hard } },
+      { selector: 'node[severity="soft"]', style: { "background-color": c["soft-bg"], "border-color": c.soft } },
+      { selector: 'node[severity="false_positive"]', style: { "background-color": c["fp-bg"], "border-color": c.fp } },
+      { selector: 'node[severity="pending"]',
+        style: { "background-color": c["pending-bg"], "border-color": c.pending, "border-style": "dashed" } },
+      { selector: "node.blocker", style: { "background-color": c["hard-bg"], "border-color": c.hard,
+        "border-style": "double", "border-width": 6 } },
+      { selector: "node.seed", style: { "background-color": c["info-bg"], "border-color": c.accent, "border-width": 5,
+        "font-weight": "bold" } },
+      { selector: "node.via", style: { "border-style": "dotted", opacity: 0.85 } },
+      { selector: "node.lane", style: { shape: "rectangle", width: 1, height: 1, "background-opacity": 0,
+        "border-width": 0, label: "data(display)", "font-size": 13, "font-weight": "bold", color: c.muted,
+        "text-valign": "center", "text-background-opacity": 0, events: "no" } },
+      { selector: "edge", style: { width: 2, "curve-style": "bezier", "line-color": c["pk-schema"],
+        "target-arrow-color": c["pk-schema"], "target-arrow-shape": "triangle", "arrow-scale": 0.8, opacity: 0.8,
+        label: "", "font-size": 9, color: c.text, "text-rotation": "autorotate", "text-background-color": c.surface,
+        "text-background-opacity": 0.9, "text-background-padding": 2 } },
+      { selector: "edge.data", style: { "line-style": "dashed", "line-dash-pattern": [6, 4], "line-color": c["pk-data"],
+        "target-arrow-color": c["pk-data"] } },
+      { selector: "edge.call", style: { "line-style": "dotted", "line-color": c["pk-call"],
+        "target-arrow-color": c["pk-call"] } },
+      { selector: "edge.app", style: { width: 5, "line-color": c["pk-app"], "target-arrow-color": c["pk-app"],
+        "line-outline-width": 1.5, "line-outline-color": c.surface } },
+      { selector: "edge.blocker", style: { "line-color": c.hard, "target-arrow-color": c.hard,
+        "target-arrow-shape": "tee", width: 3 } },
+      { selector: "edge.hover, edge.on-path", style: { label: "data(label)", opacity: 1, "z-index": 10 } },
+      { selector: "edge.on-path", style: { width: 4 } },
+      { selector: "node.on-path", style: { "border-color": c.accent, "border-width": 5, "z-index": 10 } },
+      { selector: ".dimmed", style: { opacity: 0.15 } },
+    ]];
+  }
+
+  function vectorStyle() {
+    const [c, base] = baseStyle();
+    const layer = { tsql: c["pk-call"], csharp: c["lang-cs"], python: c["lang-py"] };
+    return [...base.filter((r) => r.selector === "node" || r.selector === ".dimmed"),
+      ...Object.entries(layer).map(([k, col]) => ({ selector: `node[layer="${k}"]`,
+        style: { "background-color": col, "border-color": col } })),
+      { selector: "node", style: { "font-size": 9, "background-opacity": 0.85 } },
+      { selector: "node.in-radius", style: { "underlay-color": c.accent, "underlay-padding": 7,
+        "underlay-opacity": 0.3, "underlay-shape": "ellipse" } },
+      { selector: "node.semantic-only", style: { "border-style": "dashed", "border-width": 3, "border-color": c.soft } },
+      { selector: "node.seed", style: { "border-color": c.text, "border-width": 3 } },
+    ];
+  }
+
+  function restyleGraphs() {
+    if (graph.cy) graph.cy.style(baseStyle()[1]);
+    if (graph.vcy) graph.vcy.style(vectorStyle());
+  }
+
+  /** Swimlane: Mutation seed (with the blockers stacked under it) | Hop 1 | Hop 2 | Hop 3+. Within a lane,
+   *  nodes go to the mean row of their parents (barycenter), pushed down to avoid overlaps; ties by impact.
+   *  A lane with more than MAX_ROWS nodes wraps into sub-columns (row-major, so the barycenter order holds). */
+  function swimlanePositions(nodes, edges) {
+    const LANE_GAP = 300;
+    const SUB = 190;
+    const ROW = 66;
+    const MAX_ROWS = 10;
+    const laneOf = (n) => (n.is_seed || n.is_blocker ? 0 : Math.min(Math.max(n.hop, 1), 3));
+    const parents = new Map();
+    for (const e of edges) if (!e.is_blocker) (parents.get(e.target) || parents.set(e.target, []).get(e.target)).push(e.source);
+    const lanes = [[], [], [], []];
+    for (const n of nodes) lanes[laneOf(n)].push(n);
+    const pos = {};
+    const cols = lanes.map((ln) => Math.max(1, Math.ceil(ln.length / MAX_ROWS)));
+    const laneX = [0];
+    for (let l = 1; l <= 3; l++) laneX[l] = laneX[l - 1] + (cols[l - 1] - 1) * SUB + LANE_GAP;
+    lanes[0].sort((a, b) => (b.is_seed - a.is_seed) || a.id.localeCompare(b.id));
+    lanes[0].forEach((n, i) => { pos[n.id] = { x: 0, y: i * ROW }; });
+    for (let l = 1; l <= 3; l++) {
+      const bary = (n) => {
+        const ys = (parents.get(n.id) || []).filter((p) => pos[p]).map((p) => pos[p].y);
+        return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : Infinity;
+      };
+      const items = lanes[l].map((n) => ({ n, b: bary(n) }))
+        .sort((a, b) => (a.b - b.b) || (b.n.impact_score - a.n.impact_score) || a.n.id.localeCompare(b.n.id));
+      if (cols[l] > 1) {
+        items.forEach(({ n }, i) => {
+          const col = i % cols[l];
+          pos[n.id] = { x: laneX[l] + col * SUB, y: Math.floor(i / cols[l]) * ROW + col * (ROW / cols[l]) };
+        });
+        continue;
+      }
+      let prev = -Infinity;
+      for (const { n, b } of items) {
+        const y = Math.max(Number.isFinite(b) ? b : prev + ROW, prev + ROW);
+        pos[n.id] = { x: laneX[l], y: Number.isFinite(y) ? y : 0 };
+        prev = pos[n.id].y;
+      }
+    }
+    const top = Math.min(0, ...Object.values(pos).map((p) => p.y)) - 70;
+    const lanesUsed = lanes.map((ln, i) => (ln.length ? i : -1)).filter((i) => i >= 0);
+    return { pos, headers: lanesUsed.map((i) => ({ id: `lane:${i}`, label: ["Mutation", "Hop 1", "Hop 2", "Hop 3+"][i],
+      x: laneX[i] + ((cols[i] - 1) * SUB) / 2, y: top })) };
+  }
+
+  /** Radial: the seed in the centre, blockers on a small inner ring, then rings for Hop 1, Hop 2 and Hop 3+.
+   *  A node's angle follows the circular mean of its parents' angles, so edges stay short. */
+  function radialPositions(nodes, edges) {
+    const pos = {};
+    const angle = {};
+    const parents = new Map();
+    for (const e of edges) if (!e.is_blocker) (parents.get(e.target) || parents.set(e.target, []).get(e.target)).push(e.source);
+    const seed = nodes.find((n) => n.is_seed);
+    if (seed) pos[seed.id] = { x: 0, y: 0 };
+    const blockers = nodes.filter((n) => n.is_blocker);
+    blockers.forEach((n, i) => {
+      const a = Math.PI / 2 + (2 * Math.PI * i) / Math.max(blockers.length, 1);
+      pos[n.id] = { x: 80 * Math.cos(a), y: 80 * Math.sin(a) };
+    });
+    let radius = 80;
+    for (let ring = 1; ring <= 3; ring++) {
+      const members = nodes.filter((n) => !n.is_seed && !n.is_blocker && Math.min(Math.max(n.hop, 1), 3) === ring);
+      if (!members.length) continue;
+      radius = Math.max(radius + 150, (members.length * 70) / (2 * Math.PI));
+      const mean = (n) => {
+        const as = (parents.get(n.id) || []).filter((p) => angle[p] !== undefined).map((p) => angle[p]);
+        if (!as.length) return Infinity;
+        const sx = as.reduce((s, a) => s + Math.cos(a), 0);
+        const sy = as.reduce((s, a) => s + Math.sin(a), 0);
+        return (Math.atan2(sy, sx) + 2 * Math.PI) % (2 * Math.PI);
+      };
+      const sorted = members.map((n) => ({ n, m: mean(n) }))
+        .sort((a, b) => (a.m - b.m) || (b.n.impact_score - a.n.impact_score) || a.n.id.localeCompare(b.n.id));
+      sorted.forEach(({ n }, i) => {
+        const a = (2 * Math.PI * i) / sorted.length - Math.PI / 2;
+        angle[n.id] = (a + 2 * Math.PI) % (2 * Math.PI);
+        pos[n.id] = { x: radius * Math.cos(a), y: radius * Math.sin(a) };
+      });
+    }
+    return { pos, headers: [] };
+  }
+
+  function graphQuery() {
+    const params = radiusParams();
+    params.set("max_hops", $("#graph-hops").value);
+    const layers = checked("#graph-layers");
+    const kinds = checked("#graph-kinds");
+    const sevs = checked("#graph-sevs");
+    // an empty selection means "nothing": send a value the server accepts but that matches no node
+    params.set("layers", layers || "tsql");
+    params.set("path_kinds", kinds || "schema");
+    params.set("severities", sevs || "blocker");
+    params.set("via", $("#graph-via").checked);
+    return { params, empty: !layers || !kinds || !sevs };
+  }
+
+  async function loadGraph() {
+    if (!state.eventId) return;
+    if (typeof cytoscape !== "function") {
+      $("#graph-summary").textContent = "The graph library (static/vendor/cytoscape.min.js) did not load.";
+      return;
+    }
+    const eventId = state.eventId;
+    const seq = ++graph.seq;
+    const { params, empty } = graphQuery();
+    let view;
+    graph.busy++;
+    try { view = await api(`/api/events/${enc(eventId)}/graph-view?${params}`); } catch (e) { toast(e.message, "error"); return; }
+    finally { graph.busy--; }
+    if (seq !== graph.seq || eventId !== state.eventId) return;
+    const showBlockers = $('#graph-sevs input[value="blocker"]').checked;
+    let nodes = view.nodes.filter((n) => showBlockers || !n.is_blocker);
+    if (empty) nodes = nodes.filter((n) => n.is_seed || (n.is_blocker && showBlockers));
+    const ids = new Set(nodes.map((n) => n.id));
+    const edges = view.edges.filter((e) => ids.has(e.source) && ids.has(e.target));
+    graph.view = { ...view, nodes, edges };
+    graph.loadedFor = eventId;
+    renderGraph();
+  }
+
+  function renderGraph() {
+    const v = graph.view;
+    if (!v) return;
+    const container = $("#graph-canvas");
+    if (!graph.cy) {
+      graph.cy = cytoscape({ container, elements: [], style: baseStyle()[1],
+        minZoom: 0.1, maxZoom: 3, boxSelectionEnabled: false });
+      graph.cy.on("tap", "node", (e) => onGraphNode(e.target));
+      graph.cy.on("tap", (e) => { if (e.target === graph.cy) clearGraphPath(); });
+      graph.cy.on("mouseover", "edge", (e) => e.target.addClass("hover"));
+      graph.cy.on("mouseout", "edge", (e) => e.target.removeClass("hover"));
+    }
+    const cy = graph.cy;
+    const { pos, headers } = (graph.layout === "radial" ? radialPositions : swimlanePositions)(v.nodes, v.edges);
+    const els = [
+      ...v.nodes.map((n) => ({ group: "nodes", data: { ...n, display: nodeLabel(n), shape: SHAPE[n.asset_kind] || "ellipse",
+        px: 24 + 40 * (n.size || 0) }, classes: [n.is_seed ? "seed" : "", n.is_blocker ? "blocker" : "",
+        n.is_via ? "via" : ""].filter(Boolean).join(" "), position: pos[n.id] || { x: 0, y: 0 } })),
+      ...headers.map((hd) => ({ group: "nodes", data: { id: hd.id, display: hd.label, lane: true }, classes: "lane",
+        position: { x: hd.x, y: hd.y }, selectable: false, grabbable: false })),
+      ...v.edges.map((e) => ({ group: "edges", data: { ...e }, classes: [e.path_kind, e.is_blocker ? "blocker" : ""]
+        .filter(Boolean).join(" ") })),
+    ];
+    cy.batch(() => { cy.elements().remove(); cy.add(els); });
+    cy.resize();
+    cy.layout({ name: "preset", fit: true, padding: 40, animate: false }).run();
+    if ($("#graph-relax").checked && graph.layout === "radial") {
+      cy.layout({ name: "cose", randomize: false, animate: false, fit: true, padding: 40 }).run();
+    }
+    const real = v.nodes;
+    const count = (f) => real.filter(f).length;
+    const bits = [`${real.length} nodes`, `${count((n) => n.is_blocker)} blockers`,
+      `${count((n) => n.severity === "hard")} hard`, `${count((n) => n.severity === "soft")} soft`,
+      `${count((n) => n.layer === "csharp")} C#`, `${count((n) => n.layer === "python")} Python`];
+    $("#graph-summary").textContent = `${bits.join(" · ")} · ${v.edges.length} edges`;
+    container.setAttribute("aria-label", `Blast-radius dependency graph: ${bits.join(", ")}`);
+    if (state.inspected && cy.$id(state.inspected).nonempty()) highlightGraphPath(state.inspected);
+    startDash();
+  }
+
+  function startDash() {
+    clearInterval(graph.dashTimer);
+    if (reducedMotion() || !graph.cy) return;
+    graph.dashTimer = setInterval(() => {
+      if (graph.tab !== "graph" || !graph.cy) return;
+      graph.dash = (graph.dash + 1) % 1000;
+      graph.cy.edges(".data").style("line-dash-offset", -graph.dash);
+    }, 80);
+  }
+
+  function highlightGraphPath(nodeId) {
+    const cy = graph.cy;
+    if (!cy) return;
+    const node = cy.$id(nodeId);
+    if (node.empty()) return;
+    const bp = node.data("best_path") || [nodeId];
+    let path = cy.collection();
+    bp.forEach((id, i) => {
+      path = path.union(cy.$id(id));
+      if (i) path = path.union(cy.edges().filter((e) => e.data("source") === bp[i - 1] && e.data("target") === id));
+    });
+    cy.batch(() => {
+      cy.elements().removeClass("on-path").addClass("dimmed");
+      cy.nodes(".lane").removeClass("dimmed");
+      path.removeClass("dimmed").addClass("on-path");
+    });
+  }
+
+  function clearGraphPath() {
+    if (graph.cy) graph.cy.elements().removeClass("on-path dimmed");
+  }
+
+  function onGraphNode(node) {
+    if (node.data("lane")) return;
+    const id = node.id();
+    highlightGraphPath(id);
+    if (node.data("is_seed") || node.data("is_blocker") || node.data("is_via")) {
+      showView("explore");
+      showNode(id);
+    } else {
+      openInspector(id);
+    }
+  }
+
+  async function exportPng() {
+    if (!graph.cy || !graph.view) return;
+    const blob = graph.cy.png({ full: true, scale: 2, bg: cssVar("--surface") || "#ffffff", output: "blob" });
+    const a = h("a", { href: URL.createObjectURL(blob),
+      download: `spire-${(state.eventId || "event").replace(/[^\w.-]+/g, "-")}-blast-radius.png` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  // ------------------------------------------------------------------ vector map
+  async function loadVectorMap() {
+    if (!state.eventId) return;
+    if (typeof cytoscape !== "function") {
+      $("#vector-summary").textContent = "The graph library (static/vendor/cytoscape.min.js) did not load.";
+      return;
+    }
+    const eventId = state.eventId;
+    let m;
+    graph.busy++;
+    try { m = await api(`/api/events/${enc(eventId)}/vector-map`); } catch (e) { toast(e.message, "error"); return; }
+    finally { graph.busy--; }
+    if (eventId !== state.eventId) return;
+    graph.vmap = m;
+    graph.vLoadedFor = eventId;
+    graph.cluster = null;
+    const notice = $("#vector-notice");
+    notice.hidden = !m.notice;
+    notice.textContent = m.notice || "";
+    if (!graph.vcy) {
+      graph.vcy = cytoscape({ container: $("#vector-canvas"), elements: [], style: vectorStyle(),
+        minZoom: 0.1, maxZoom: 4, boxSelectionEnabled: false, autoungrabify: true });
+      graph.vcy.on("tap", "node", (e) => {
+        const p = e.target.data();
+        if (p.in_radius) openInspector(p.id);
+        else { showView("explore"); showNode(p.id); }
+      });
+      graph.vcy.on("mouseover", "node", (e) => { $("#vector-summary").textContent = pointText(e.target.data()); });
+      graph.vcy.on("mouseout", "node", () => { $("#vector-summary").textContent = vectorSummary(); });
+    }
+    const S = 320;
+    const vcy = graph.vcy;
+    vcy.batch(() => {
+      vcy.elements().remove();
+      vcy.add(m.points.map((p) => ({ group: "nodes", data: { ...p, id: p.node_id,
+        display: nodeLabel({ id: p.node_id, label: p.label, layer: p.layer }), shape: SHAPE[p.asset_kind] || "ellipse",
+        px: p.in_radius ? 22 : 16 },
+      classes: [p.in_radius ? "in-radius" : "", p.semantic_only ? "semantic-only" : "", p.role === "seed" ? "seed" : ""]
+        .filter(Boolean).join(" "), position: { x: p.x * S, y: -p.y * S } })));
+    });
+    vcy.resize();
+    vcy.layout({ name: "preset", fit: true, padding: 40, animate: false }).run();
+    const colors = { tsql: cssVar("--pk-call"), csharp: cssVar("--lang-cs"), python: cssVar("--lang-py") };
+    $("#vector-legend").replaceChildren(...m.clusters.map((c) => {
+      const layers = m.points.filter((p) => p.cluster === c.id).map((p) => p.layer);
+      const top = ["tsql", "csharp", "python"].sort((a, b) => layers.filter((x) => x === b).length
+        - layers.filter((x) => x === a).length)[0];
+      return h("li", {}, h("button", { type: "button", "data-cluster": c.id, "aria-pressed": "false",
+        onclick: (e) => toggleCluster(c.id, e.currentTarget) },
+      h("span", { class: "swatch", style: `background:${colors[top]}` }), `${c.label || `cluster ${c.id}`} (${c.size})`));
+    }));
+    $("#vector-summary").textContent = vectorSummary();
+  }
+
+  function vectorSummary() {
+    const m = graph.vmap;
+    if (!m || !m.points.length) return "";
+    const n = (f) => m.points.filter(f).length;
+    const ev = m.explained_variance || [0, 0];
+    return `${m.points.length} objects · ${n((p) => p.in_radius)} in the blast radius · `
+      + `${n((p) => p.semantic_only)} semantic-only · ${m.clusters.length} clusters · `
+      + `PC1 ${Math.round(ev[0] * 100)}% / PC2 ${Math.round(ev[1] * 100)}% of the variance`;
+  }
+
+  function pointText(p) {
+    const c = (graph.vmap.clusters.find((x) => x.id === p.cluster) || {}).label || `cluster ${p.cluster}`;
+    const near = p.nearest_in_radius ? ` · ${fmt(p.similarity, 2)} similar to ${short(p.nearest_in_radius)}` : "";
+    return `${p.label} · ${LANG_NAME[{ tsql: "sql" }[p.layer] || p.layer]} · ${c}${near}`
+      + (p.semantic_only ? " · semantic coupling without a dependency" : "");
+  }
+
+  function toggleCluster(id, button) {
+    const vcy = graph.vcy;
+    const on = graph.cluster !== id;
+    graph.cluster = on ? id : null;
+    for (const b of $$("#vector-legend button")) b.setAttribute("aria-pressed", String(on && b === button));
+    vcy.batch(() => {
+      vcy.nodes().removeClass("dimmed");
+      if (on) vcy.nodes().filter((n) => n.data("cluster") !== id).addClass("dimmed");
+    });
+  }
+
+  // ------------------------------------------------------------------ cascade tabs
+  function showCascadeTab(name) {
+    graph.tab = name;
+    for (const b of $$("#cascade-tabs .tab")) {
+      const on = b.dataset.tab === name;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+    $("#cards-view").hidden = name !== "cards";
+    $("#graph-view").hidden = name !== "graph";
+    $("#vector-map").hidden = name !== "vector";
+    if (name === "graph") {
+      if (graph.loadedFor !== state.eventId) loadGraph();
+      else if (graph.cy) {
+        graph.cy.resize();
+        graph.cy.fit(undefined, 40);
+        if (state.inspected) highlightGraphPath(state.inspected);
+      }
+    } else if (name === "vector") {
+      if (graph.vLoadedFor !== state.eventId) loadVectorMap();
+      else if (graph.vcy) { graph.vcy.resize(); graph.vcy.fit(undefined, 40); }
+    }
+  }
+
+  function invalidateGraphs() {
+    graph.loadedFor = null;
+    graph.vLoadedFor = null;
+    graph.view = null;
+    graph.vmap = null;
+    if (graph.cy) graph.cy.elements().remove();
+    if (graph.vcy) graph.vcy.elements().remove();
+    $("#graph-summary").textContent = "";
+    $("#vector-summary").textContent = "";
+    $("#vector-legend").replaceChildren();
+    $("#vector-notice").hidden = true;
+    if (state.eventId && graph.tab === "graph") loadGraph();
+    if (state.eventId && graph.tab === "vector") loadVectorMap();
+  }
+
   // ------------------------------------------------------------------ inspector
   function closeInspector() {
     $("#inspector").hidden = true;
@@ -996,8 +1431,11 @@
     });
   }
 
-  async function copyFix(pre = "#fix", button = "#copy-fix") {
-    const text = $(pre).textContent;
+  function copyFix(pre = "#fix", button = "#copy-fix") {
+    return copyText($(pre).textContent, button, "Suggested fix copied.");
+  }
+
+  async function copyText(text, button, message) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -1009,9 +1447,11 @@
       document.execCommand("copy");
       ta.remove();
     }
-    $(button).textContent = "Copied";
-    setTimeout(() => { $(button).textContent = "Copy"; }, 1500);
-    toast("Suggested fix copied.");
+    const btn = $(button);
+    btn.dataset.label = btn.dataset.label || btn.textContent;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = btn.dataset.label; }, 1500);
+    toast(message);
   }
 
   // ------------------------------------------------------------------ wiring
@@ -1023,7 +1463,7 @@
     for (const cb of $$("#search-types input, #search-languages input, #search-flags input")) cb.addEventListener("change", runSearch);
     $("#radius-params").addEventListener("submit", (e) => e.preventDefault());
     for (const id of ["#param-hops", "#param-decay", "#param-data"]) {
-      $(id).addEventListener("change", () => loadRadius());
+      $(id).addEventListener("change", () => { loadRadius(); invalidateGraphs(); });
     }
     $("#audit-all").addEventListener("click", auditAll);
     $("#ollama-pill").addEventListener("click", () => recheckOllama());
@@ -1032,10 +1472,38 @@
     $("#run-audit").addEventListener("click", () => runAudit(false));
     $("#refresh-audit").addEventListener("click", () => runAudit(true));
     $("#copy-fix").addEventListener("click", () => copyFix("#fix", "#copy-fix"));
+    for (const b of $$("#cascade-tabs .tab")) b.addEventListener("click", () => showCascadeTab(b.dataset.tab));
+    $("#cascade-tabs").addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      const tabs = $$("#cascade-tabs .tab");
+      const i = tabs.findIndex((t) => t.dataset.tab === graph.tab);
+      const next = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+      showCascadeTab(next.dataset.tab);
+      next.focus();
+    });
+    $("#graph-toolbar").addEventListener("submit", (e) => e.preventDefault());
+    for (const b of $$("#graph-toolbar [data-layout]")) {
+      b.addEventListener("click", () => {
+        graph.layout = b.dataset.layout;
+        for (const o of $$("#graph-toolbar [data-layout]")) o.setAttribute("aria-pressed", String(o === b));
+        renderGraph();
+      });
+    }
+    $("#graph-relax").addEventListener("change", () => renderGraph());
+    for (const cb of $$("#graph-layers input, #graph-kinds input, #graph-sevs input, #graph-via")) {
+      cb.addEventListener("change", () => loadGraph());
+    }
+    $("#graph-hops").addEventListener("input", () => { $("#graph-hops-value").textContent = $("#graph-hops").value; });
+    $("#graph-hops").addEventListener("change", () => loadGraph());
+    $("#export-png").addEventListener("click", exportPng);
+    $("#copy-mermaid").addEventListener("click", () => {
+      if (graph.view) copyText(graph.view.mermaid, "#copy-mermaid", "Mermaid flowchart copied.");
+    });
     $("#copy-app-fix").addEventListener("click", () => copyFix("#app-fix", "#copy-app-fix"));
     document.addEventListener("keydown", (e) => {
       const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
       if (e.key === "Escape" && !$("#inspector").hidden) { closeInspector(); return; }
+      if (e.key === "Escape" && graph.tab === "graph") { clearGraphPath(); return; }
       if (e.key === "/" && !typing) {
         e.preventDefault();
         showView("explore");

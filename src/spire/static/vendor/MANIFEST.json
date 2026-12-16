@@ -1,0 +1,14 @@
+{
+  "comment": "Vendored, pinned, offline browser libraries (PLAN.md \u00a711.3). Update with npm pack and re-hash; tests/test_api_ui.py checks every file here is listed and matches its sha256.",
+  "files": [
+    {
+      "file": "cytoscape.min.js",
+      "package": "cytoscape",
+      "version": "3.35.1",
+      "license": "MIT",
+      "license_file": "LICENSE-cytoscape.txt",
+      "source": "npm:cytoscape@3.35.1 dist/cytoscape.min.js",
+      "sha256": "01f8eb13651e2ab576d59b3757006707a916e460828707de37a34b40b7a0ff06"
+    }
+  ]
+}

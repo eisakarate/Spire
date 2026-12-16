@@ -16,6 +16,8 @@ $RECYCLE.BIN/
 *.png
 # ...but keep the golden test fixtures (expected outputs, audit cases)
 !tests/fixtures/**/*.json
+# ...and the vendored-library manifest (hashes checked by tests)
+!src/spire/static/vendor/MANIFEST.json
 
 ### Python / project
 .venv/

@@ -100,6 +100,16 @@ The pipeline, in the order the API's Batch 1 job runs it:
    and DOM built with `h()`, never `innerHTML` (a test enforces this). Syntax highlighting is the built-in
    `tokenizeLines` (SQL / C# / Python), not a library. Every id `app.js` uses must exist in `index.html`, and
    new landmarks go in `LANDMARKS` in `test_api_ui.py`.
+   - **`static/vendor/`** holds the only third-party browser code: Cytoscape.js 3.35.1 (MIT).
+     - `MANIFEST.json` lists every file with its sha256 and license file.
+     - `.gitattributes` stores the folder `-text`, so hashes survive `core.autocrlf`.
+     - A test rejects unlisted files, hash drift, copyleft licenses and network calls.
+     - To update: `npm pack cytoscape@<v> --ignore-scripts` into a scratch dir, copy `dist/cytoscape.min.js`,
+       then re-hash.
+     - No GPL code: `cytoscape-svg` was rejected for that reason, so there is no SVG export.
+   - The graph and vector-map tabs compute their layouts in `app.js` (swimlane barycenter, radial circular mean)
+     and apply them as `preset`. `window.__spire` exposes `graph` / `vectorMap` (Cytoscape instances),
+     `graphView` / `vectorView` (payloads) and `graphBusy` for tests.
 
 `config.py` holds the Pydantic settings. Precedence is kwargs > env > `.env` > `config/ollama.yaml` > defaults,
 and `describe()` reports where each value came from.
@@ -129,6 +139,6 @@ and `describe()` reports where each value came from.
 
 ## Project notes
 
-- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M10, all done).
+- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M16, all done).
 - Decisions, measurements and gotchas per milestone go in
   [claud_processing_notes.md](claud_processing_notes.md), newest first. PLAN.md only gets the tick.

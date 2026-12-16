@@ -112,7 +112,7 @@ src/spire/
     auditor.py  fake.py
   api/     app.py  state.py  jobs.py  graph_view.py  routes_{ingest,search,impact,audit,health}.py
   static/  index.html  styles.css  app.js
-    vendor/                         # vendored, pinned, offline (§11.3): cytoscape.min.js, cytoscape-svg.js,
+    vendor/                         # vendored, pinned, offline (§11.3): cytoscape.min.js,
                                     # MANIFEST.json {file, version, sha256, license}, LICENSE-* files
 tests/
   conftest.py
@@ -534,9 +534,9 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M13** Qdrant + cross-language LLM | payload/indexes (§4.5); `prompts.py` app template + facts; `slicer.py` app statements; `AuditVerdict.suggested_app_fix`; `PROMPT_VERSION` `audit-v2` | app group I; 3 app `audit_cases` (mock + `live`) |
 | **M14** App API, UI & docs | ingest/search/counts, language chips, `C#`/`Py` badges, syntax highlighting, folder picker; README / CLAUDE.md | api_ui additions; E2E step 9 |
 | **M15** Graph-view & vector-map API | `api/graph_view.py` (payload + Mermaid), `vector/projection.py` (PCA, k-means, coupling), routes, `vector_map` settings | api_ui groups D–E (§11.4) |
-| **M16** Graph & vector UI | `static/vendor/` (Cytoscape.js + cytoscape-svg + MANIFEST), Cards / Graph / Vector map tabs, layouts, encodings, filters, inspector sync, SVG/PNG/Mermaid export | api_ui group B additions; E2E steps 10–11; manual checklist |
+| **M16** Graph & vector UI | `static/vendor/` (Cytoscape.js + MANIFEST), Cards / Graph / Vector map tabs, layouts, encodings, filters, inspector sync, PNG/Mermaid export | api_ui group B additions; E2E steps 10–11; manual checklist |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [ ] M16
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [x] M16
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 
@@ -1975,11 +1975,12 @@ Also, in `test_api_ui.py`:
 
 **Constraints:**
 - Keep the zero-build vanilla UI.
-- Graph rendering uses **Cytoscape.js vendored under `static/vendor/`**, with the `cytoscape-svg` extension
-  for SVG export.
+- Graph rendering uses **Cytoscape.js vendored under `static/vendor/`**.
   - Versions are pinned at M16 start, with `vendor/MANIFEST.json` `{file, version, sha256, license}` and the
-    LICENSE files.
-  - `index.html` loads `/static/vendor/cytoscape.min.js` and `/static/vendor/cytoscape-svg.js` before `app.js`.
+    LICENSE files. Vendored files must have a permissive license (a test rejects GPL / AGPL).
+  - `index.html` loads `/static/vendor/cytoscape.min.js` before `app.js`.
+  - **No SVG export** (decided at M16): the `cytoscape-svg` extension is GPLv3, which cannot ship inside this MIT
+    project. PNG export and Copy Mermaid cover sharing a picture and a diffable text.
 - **No CDN or network URL anywhere**, so offline and air-gapped use keep working.
 
 ### 11.1 Graph-view payload — `GET /api/events/{id}/graph-view` (`api/graph_view.py`)
@@ -2137,7 +2138,7 @@ Toolbar (`#graph-toolbar`):
 - severity chips: Blockers / Hard break / Soft impact / False positive & pending
 - `max_hops` slider (1–6)
 - "via nodes" toggle
-- `#export-svg`, `#export-png`, `#copy-mermaid`
+- `#export-png`, `#copy-mermaid`
 
 Any filter change refetches `graph-view`.
 
@@ -2192,8 +2193,7 @@ Edges have arrows. Labels show on hover and on highlighted paths.
 - Selecting a card in the Cards tab highlights the same path when the Graph tab is opened.
 
 **Export.**
-- `cy.svg({full: true, bg})` → `spire-<event>-blast-radius.svg`
-- `cy.png({full: true, scale: 2, bg})` → `.png`
+- `cy.png({full: true, scale: 2, bg})` → `spire-<event>-blast-radius.png`
 - **Copy Mermaid** copies the server's `mermaid` string.
 
 **Accessibility.** The canvas container has an `aria-label` and a live text summary ("23 nodes · 2 blockers ·
@@ -2268,7 +2268,7 @@ migration):
   - `url(http`
 
   XML namespace strings (`http://www.w3.org/…`) and LICENSE text are allowed.
-- New landmark ids: `cascade-tabs`, `graph-view`, `graph-toolbar`, `vector-map`, `export-svg`, `export-png`,
+- New landmark ids: `cascade-tabs`, `graph-view`, `graph-toolbar`, `vector-map`, `export-png`,
   `copy-mermaid`, `search-languages`.
 
 **Group C, Playwright E2E** (continues after step 9, b2_06 with app fixtures):
@@ -2278,7 +2278,7 @@ migration):
   - Hard alone leaves only red nodes, plus the seed and blockers
   - clicking `cs_method …CountShipped` opens the inspector on it and marks its `best_path` as `on-path`
   - Radial puts the seed at the centre
-  - Export SVG downloads a file starting with `<svg`; Export PNG downloads one with a PNG signature
+  - Export PNG downloads a file with a PNG signature
   - Copy Mermaid puts text starting with `flowchart LR` on the clipboard
 - **Step 11, Vector map tab:**
   - points render
@@ -2289,6 +2289,6 @@ migration):
 - With real services:
   - Swimlane and Radial readability on b2_06 with the app fixtures
   - dark-theme colours
-  - SVG and PNG exports open correctly
+  - PNG exports open correctly
   - the Mermaid text renders in a GitHub PR preview
 - On the vector map, check whether `semantic_only` points are plausible couplings with the real embeddings.
