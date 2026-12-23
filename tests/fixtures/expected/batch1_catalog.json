@@ -451,7 +451,8 @@
     "trigger:dbo.trg_orders_statusaudit": {
       "kind": "trigger",
       "params": [],
-      "trigger_events": [
+      "timing": "AFTER",
+      "events": [
         "UPDATE"
       ],
       "parent_table": "dbo.orders"

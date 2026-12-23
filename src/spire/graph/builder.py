@@ -17,7 +17,10 @@ Edge construction, provider → consumer:
 ``produces``       view / TVF / proc → its ocols (structural)
 ``computes``       column → computed column
 ``schema_bound``   column / table / func / view → schemabound view or func
-``fires``          table → trigger;  ``fk`` parent → child table, ``fk_rev`` child → parent
+``fires``          table → trigger; ``timing``, ``events``, ``update_columns`` (§3.5)
+``trigger_exec``   trigger → proc it EXECs: the only caller → callee edge, for trigger chains (§5.3); same
+                   ``lines`` / ``sites`` / ``in_try_catch`` as the ``exec_by`` it accompanies
+``fk``             parent → child table, ``fk_rev`` child → parent
 ``has_column``     table → column (also ``##temp`` → its columns); ``has_constraint`` table / column →
                    constraint (``role``: key | include | ref | expression)
 ``resolves_to``    synonym → its local target
@@ -140,7 +143,7 @@ class _Builder:
                 attrs.update(result_sets=len(pl.result_set_columns()), rs_wildcard=pl.rs_wildcard)
             if info.kind == "trigger":
                 attrs.update(parent_table=f"table:{info.parent_table.canonical}" if info.parent_table else None,
-                             trigger_events=list(info.trigger_events))
+                             timing=info.timing, events=list(info.events), update_columns=pl.update_columns)
             self.sg.add_node(pid, info.kind, **attrs)
         for s in self.cat.synonyms.values():
             self.sg.add_node(s.id, "synonym", name=s.name.canonical, schema=s.name.schema,
@@ -219,12 +222,14 @@ class _Builder:
                 "arg_bindings": {(a.param or f"${i}"): asdict(a) | {"derives": sorted(a.derives)}
                                  for i, a in enumerate(c.args, 1)},
             } for c in cs]
-            self._edge_or_unresolved(
-                callee, pid, "exec_by", pid, lines={c.line for c in cs if c.line}, sites=recs,
-                in_try_catch=all(c.in_try_catch for c in cs),
+            lines, in_try_catch = {c.line for c in cs if c.line}, all(c.in_try_catch for c in cs)
+            added = self._edge_or_unresolved(
+                callee, pid, "exec_by", pid, lines=lines, sites=recs, in_try_catch=in_try_catch,
                 insert_exec_target=next((c.insert_exec_target for c in cs if c.insert_exec_target), None),
                 output_bindings={k: v for c in cs for k, v in c.output_bindings.items()},
                 return_var=next((c.return_var for c in cs if c.return_var), None))
+            if added and self.sg.node(pid)["kind"] == "trigger":
+                self.sg.add_edge(pid, callee, "trigger_exec", lines=set(lines), sites=recs, in_try_catch=in_try_catch)
 
     def _schema_bound(self, pid: str, pl: ProgramLineage) -> None:
         by_table: dict[str, set[str]] = {}
@@ -255,7 +260,9 @@ class _Builder:
             if p.kind == "trigger" and p.parent_table is not None:
                 t = self.cat.table(p.parent_table)
                 if t is not None:
-                    self.sg.add_edge(t.id, p.id, "fires", events=set(p.trigger_events))
+                    pl = self.m.programs.get(p.id)
+                    self.sg.add_edge(t.id, p.id, "fires", timing=p.timing, events=list(p.events),
+                                     update_columns=pl.update_columns if pl else None)
         for s in self.cat.synonyms.values():
             if s.resolved_id and s.resolved_id in self.sg:
                 self.sg.add_edge(s.id, s.resolved_id, "resolves_to")

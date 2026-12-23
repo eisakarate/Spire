@@ -24,7 +24,7 @@ ALIAS_KINDS = frozenset({"synonym"})
 
 EDGE_KINDS = frozenset({
     "reads", "writes", "derives", "invokes", "exec_by", "produces", "computes", "schema_bound",
-    "resolves_to", "references", "has_constraint", "has_column", "fires", "fk", "fk_rev",
+    "resolves_to", "references", "has_constraint", "has_column", "fires", "trigger_exec", "fk", "fk_rev",
     "app_maps_entity", "app_reads", "app_writes", "app_calls_proc", "app_contains",
 })
 # app dependency edges always point SQL → app (§4.2); app_contains (class / module → member) is structural

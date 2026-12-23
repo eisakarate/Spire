@@ -9,6 +9,10 @@ sqlglot can't parse T-SQL control flow reliably: ``BEGIN TRY``, ``IF … BEGIN �
    ``CONDITION`` segments so their column and table references are still resolved.
 3. Each segment's text is an exact slice of the batch, so sqlglot's line metadata maps back with
    ``Segment.line``.
+4. **Update guards** (triggers, §3.5): a statement governed by ``IF UPDATE(a) [OR UPDATE(b) …]`` (the next
+   statement, or a ``BEGIN … END`` block; never the ``ELSE`` branch) carries ``update_guard = {a, b}``. Any
+   other condition (``AND``, ``NOT``, ``COLUMNS_UPDATED()``, …) is no guard; statements inside it keep the
+   guard of an enclosing scope.
 
 A statement ends at ``;`` or where another statement keyword starts at paren depth 0, except continuations:
 ``INSERT … SELECT/EXEC``, ``UPDATE … SET``, ``WITH cte AS (…) <main statement>``, ``… UNION SELECT``,
@@ -39,6 +43,7 @@ class Segment:
     end_line: int
     in_try: bool = False
     in_catch: bool = False
+    update_guard: frozenset[str] | None = None   # columns of the governing IF UPDATE(…) (triggers)
 
     def text_line(self, sqlglot_line: int) -> int:
         """Map a sqlglot ``meta['line']`` inside ``text`` to the segmented text's line."""
@@ -95,6 +100,22 @@ def _is_cte_start(toks: list[Tok], i: int) -> bool:
     return False
 
 
+def _update_guard(toks: list[Tok], first: int, last: int) -> frozenset[str] | None:
+    """``UPDATE(a) [OR UPDATE(b) …]`` (parentheses allowed) → ``{a, b}``; anything else → None."""
+    words = [t for t in toks[first : last + 1] if t.type not in ("L_PAREN", "R_PAREN")]
+    if len(words) < 2 or len(words) % 3 != 2:
+        return None
+    cols = set()
+    for n in range(0, len(words), 3):
+        upd, col = words[n], words[n + 1]
+        if not upd.kw("UPDATE") or col.type not in ("VAR", "IDENTIFIER"):
+            return None
+        if n + 2 < len(words) and not words[n + 2].kw("OR"):
+            return None
+        cols.add(col.text.lower())
+    return frozenset(cols)
+
+
 def segment(text: str, toks: list[Tok] | None = None, start: int = 0, end: int | None = None) -> SegmentResult:
     res = SegmentResult()
     if toks is None:
@@ -104,23 +125,45 @@ def segment(text: str, toks: list[Tok] | None = None, start: int = 0, end: int |
             return res
     end = len(toks) if end is None else end
     blocks: list[str] = []          # BLOCK | TRY | CATCH
-    cur: dict | None = None         # {kind, first, last, insert_src, update_set, with_main}
+    guards: list[frozenset[str] | None] = []   # parallel to ``blocks``: the update guard of each block
+    pending: frozenset[str] | None = None      # guard of the last IF, for its statement / BEGIN block
+    cur: dict | None = None         # {kind, first, last, insert_src, update_set, with_main, guard}
+
+    def scope_guard() -> frozenset[str] | None:
+        return next((g for g in reversed(guards) if g is not None), None)
 
     def close() -> None:
-        nonlocal cur
+        nonlocal cur, pending
         if cur is not None and cur["last"] >= cur["first"]:
             a, b = toks[cur["first"]], toks[cur["last"]]
             res.segments.append(Segment(
                 kind=cur["kind"], text=text[a.start : b.end + 1], line=a.line, end_line=b.line,
                 in_try="TRY" in blocks, in_catch="CATCH" in blocks,
+                update_guard=cur["guard"] or scope_guard(),
             ))
+            if cur["kind"] == "CONDITION":
+                pending = _update_guard(toks, cur["first"], cur["last"]) or pending
         cur = None
 
     def open_(kind: str, first: int) -> None:
-        nonlocal cur
+        nonlocal cur, pending
         close()
+        guard = None
+        if kind != "CONDITION":   # a nested IF passes the pending guard on to its own statement
+            guard, pending = pending, None
         cur = {"kind": kind, "first": first, "last": first - 1, "insert_src": False,
-               "update_set": False, "with_main": False, "case": 0}
+               "update_set": False, "with_main": False, "case": 0, "guard": guard}
+
+    def push(kind: str) -> None:
+        nonlocal pending
+        blocks.append(kind)
+        guards.append(pending)
+        pending = None
+
+    def pop() -> None:
+        if blocks:
+            blocks.pop()
+            guards.pop()
 
     def is_continuation(i: int, word: str) -> bool:
         if cur is None:
@@ -179,20 +222,14 @@ def segment(text: str, toks: list[Tok] | None = None, start: int = 0, end: int |
         elif word == "END":
             close()
             nxt = toks[i + 1] if i + 1 < end else None
-            if nxt is not None and nxt.kw("TRY", "CATCH"):
-                if blocks:
-                    blocks.pop()
-                i += 2
-            else:
-                if blocks:
-                    blocks.pop()
-                i += 1
+            pop()
+            i += 2 if nxt is not None and nxt.kw("TRY", "CATCH") else 1
             continue
         elif word == "BEGIN":
             nxt = toks[i + 1] if i + 1 < end else None
             if nxt is not None and nxt.kw("TRY", "CATCH"):
                 close()
-                blocks.append(nxt.text.upper())
+                push(nxt.text.upper())
                 i += 2
                 continue
             if nxt is not None and nxt.kw("TRAN", "TRANSACTION", "DISTRIBUTED"):
@@ -201,11 +238,12 @@ def segment(text: str, toks: list[Tok] | None = None, start: int = 0, end: int |
                 i += 1
                 continue
             close()
-            blocks.append("BLOCK")
+            push("BLOCK")
             i += 1
             continue
         elif word == "ELSE" and not in_case:
             close()
+            pending = None   # the ELSE branch is not governed by the IF's guard
             i += 1
             continue
         elif word in ("IF", "WHILE") and not in_case:

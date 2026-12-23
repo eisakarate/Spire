@@ -7,6 +7,8 @@
 - ``has_constraint`` from a column (key / include / ref / expression): reversed — a constraint depends on
   its columns (the same relation the blocker pass uses);
 - ``writes``: kept (program → entity: the writer depends on the target's shape);
+- ``trigger_exec`` (trigger → proc, §5.3): ignored — the ``exec_by`` it accompanies already gives the call
+  relation and its closure;
 - ``exec_by`` (callee → caller): reversed to caller → callee, **plus call closure**: a caller also depends
   on everything its callees depend on, weighted ``CALL_DECAY`` per call level. Without it an orchestrating
   proc (``EXEC a; EXEC b``) only points at procs, which have little authority, and gets almost no hub score.

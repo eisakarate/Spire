@@ -142,7 +142,8 @@ class ProgramInfo:
     return_columns: list[tuple[str, str | None]] = field(default_factory=list)  # multi_tvf (name, type)
     view_columns: list[str] = field(default_factory=list)  # CREATE VIEW v (a, b)
     parent_table: ObjectName | None = None  # trigger
-    trigger_events: list[str] = field(default_factory=list)
+    timing: str | None = None               # trigger: AFTER | INSTEAD_OF | BEFORE (§3.5)
+    events: list[str] = field(default_factory=list)   # trigger: ⊆ [INSERT, UPDATE, DELETE], canonical order
     body_token: int | None = None           # index of the first body token in lex(batch.text)
 
     @property
@@ -274,7 +275,7 @@ class Catalog:
 
         def prog(p: ProgramInfo) -> dict:
             d: dict = {"kind": p.kind, "params": [asdict(x) for x in p.params]}
-            for key in ("func_type", "return_type", "return_var", "view_columns", "trigger_events"):
+            for key in ("func_type", "return_type", "return_var", "view_columns", "timing", "events"):
                 if getattr(p, key):
                     d[key] = getattr(p, key)
             if p.return_columns:
@@ -525,6 +526,9 @@ class _Builder:
                         start_line=batch.start_line, end_line=batch.end_line, definition=batch.text, batch=batch)
         p.body_token = find_body_start(toks, header.kind)
         _parse_program_header(p, toks, batch.text)
+        if p.timing == "BEFORE":
+            self.cat.warnings.append(f"{batch.file}:{batch.start_line}: non_tsql_trigger_timing: {p.id} uses BEFORE, "
+                                     "which T-SQL does not have; treated like INSTEAD OF")
         if p.body_token is None:
             self.cat.warnings.append(f"{batch.file}:{batch.start_line}: no body found for {p.id}")
         if name.canonical in self.cat.programs:
@@ -715,13 +719,42 @@ def _parse_program_header(p: ProgramInfo, toks: list[Tok], text: str) -> None:
             tbl, k = read_name(toks, on + 1)
             if isinstance(tbl, ObjectName):
                 p.parent_table = ObjectName(tbl.name, tbl.schema)
-            p.trigger_events = [toks[n].text.upper() for n in range(k, head_end)
-                                if toks[n].kw("INSERT", "UPDATE", "DELETE")]
+            p.timing, p.events = _trigger_timing_events(toks, k, head_end)
     # WITH SCHEMABINDING anywhere in the header (views / functions)
     p.schemabound = any(toks[k].kw("SCHEMABINDING") for k in range(j, head_end))
 
 
+TRIGGER_EVENTS = ("INSERT", "UPDATE", "DELETE")
+
+
+def _trigger_timing_events(toks: list[Tok], start: int, end: int) -> tuple[str, list[str]]:
+    """``[WITH …] {FOR | AFTER | INSTEAD OF | BEFORE} {INSERT, UPDATE, DELETE} [WITH APPEND] [NOT FOR REPLICATION]``.
+
+    ``FOR`` and a missing timing word mean ``AFTER`` (the T-SQL default); ``BEFORE`` is not T-SQL and is kept as
+    written (the catalog warns). Events are read only after the timing word, in canonical order."""
+    timing, at = "AFTER", None
+    for k in range(start, end):
+        t = toks[k]
+        if t.kw("FOR") and not (k > start and toks[k - 1].kw("NOT")):
+            timing, at = "AFTER", k + 1
+        elif t.kw("AFTER"):
+            timing, at = "AFTER", k + 1
+        elif t.kw("BEFORE"):
+            timing, at = "BEFORE", k + 1
+        elif t.kw("INSTEAD") and k + 1 < end and toks[k + 1].kw("OF"):
+            timing, at = "INSTEAD_OF", k + 2
+        if at is not None:
+            break
+    seen: set[str] = set()
+    for k in range(at if at is not None else start, end):
+        if toks[k].kw("NOT", "WITH"):
+            break
+        if toks[k].kw(*TRIGGER_EVENTS):
+            seen.add(toks[k].text.upper())
+    return timing, [e for e in TRIGGER_EVENTS if e in seen]
+
+
 __all__ = [
     "Catalog", "ColumnInfo", "ConstraintInfo", "ParamInfo", "ProgramInfo", "Resolution", "SynonymInfo",
-    "TableInfo", "build_catalog",
+    "TRIGGER_EVENTS", "TableInfo", "build_catalog",
 ]

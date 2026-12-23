@@ -12,6 +12,17 @@ Notes and decisions log for the Spire → T-SQL Change-Impact Cascade Analyzer b
   - Both models fully in VRAM (GPU, not CPU as assumed). `qwen3:8b` context_length is 40960.
   - Measured 3.06 chars/token, so the default `chars_per_token` becomes 3.0.
   - Observation: on an `UPDATE … SET Status='Shipped'` after `Status → INT`, the model said SOFT_IMPACT (0.95). The heuristic `literal_type_conflict` rule says hard, so the live golden cases may need prompt work or tolerance (M7).
+- 2026-12-23 **M17 done.** Trigger timing + graph. Default suite 783 passed (754 + 29 in `test_trigger_cascade.py` groups A–B).
+  - `catalog._trigger_timing_events`: the first `FOR` / `AFTER` / `INSTEAD OF` / `BEFORE` after the parent table sets the timing. `NOT FOR REPLICATION` is skipped, so its `FOR` is no timing word, and event reading stops at `NOT` / `WITH`. `BEFORE` adds the catalog warning `non_tsql_trigger_timing`.
+  - `ProgramInfo.trigger_events` was renamed to `events` and `timing` was added. Both changes went into the golden `batch1_catalog.json` by hand. `test_constraint_edges` now asserts `fires` as `("AFTER", ["UPDATE"], ["status"])`, since `events` is a list now, not a set.
+  - Update guard: the segmenter flattens control flow, so `Segment.update_guard` is tracked there.
+    - `guards` is a stack parallel to `blocks`; `pending` holds the last IF's guard.
+    - `pending` applies to the next statement or `BEGIN` block. `ELSE` clears it, and a non-guard IF keeps the enclosing guard.
+    - `ProgramLineage.update_columns` is the union of the guards over the effect statements: catalog / `##` writes, calls and dynamic SQL. It is None as soon as one effect is unguarded.
+    - `IF NOT UPDATE(x) RETURN;` is deliberately not a guard; the conservative reading is "any UPDATE".
+  - `trigger_exec` is added only when the matching `exec_by` was created, with the same `lines` / `sites` / `in_try_catch`. Removing it leaves `dependency_edges` and the HITS scores identical; that is asserted.
+  - The batch1 trigger fixture (`tests/fixtures/triggers/batch1`, 14 triggers) loads with exactly one warning (the `BEFORE` one) and no unresolved refs. Batch 2 and the `trg_b2_*.json` expectations are for M18.
+- 2026-12-22 **Plan: trigger cascades (M17–M19).** PLAN.md §3.5, §4.2, §5.1, new §5.3, §7, §8.3-I, new §8.5. Decisions with the user: (1) trigger → proc is a scoped forward `trigger_exec` data exception (proc at most soft, `invoked_by_trigger`; the callee → caller invariant stays for procs); (2) AFTER-trigger rollback is flag-only in v1 (`rolls_back_writer`, no new hops); (3) `BEFORE` accepted leniently (`non_tsql_trigger_timing`, treated like INSTEAD OF), `FOR` = AFTER, op-matched chains on by default. The 9 `b2_*` expectations must not move; trigger fixtures live in `tests/fixtures/triggers/`.
 - 2026-12-16 **M16 done.** Graph and vector-map UI. Default suite 754 passed; `-m e2e` 11 passed (new steps
   10–11), stable over repeated runs.
   - **Licence decision (user): no SVG export.** `cytoscape-svg` 0.4.0 is GPLv3, while Spire and Cytoscape.js are

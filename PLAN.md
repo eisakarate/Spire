@@ -245,7 +245,17 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
     - text that won't parse: a literal scan for catalog table/column mentions, kept as `literal_mentions`
   - **Routing:** `has_dynamic_sql` objects in a blast radius are always `needs_review` and are **queued first for `qwen3:8b`** in audit-all.
 - **Computed columns**: `computes` edges from referenced columns, `invokes` from UDFs. **Constraints/indexes** are constraint nodes; unnamed ones get `$auto` ids.
-- **Triggers**: `inserted`/`deleted` → the parent table; `UPDATE(col)` → clause `update_check`; a `fires` edge.
+- **Triggers** (header parsed in pass 1, `catalog.py`; trigger cascades in §5.3):
+  - `timing`:
+    - `AFTER` / `FOR` → `"AFTER"`
+    - `INSTEAD OF` → `"INSTEAD_OF"`
+    - `BEFORE` → `"BEFORE"`: not T-SQL; accepted leniently with catalog warning `non_tsql_trigger_timing` and treated like `INSTEAD_OF`
+    - no timing word → `"AFTER"`, the T-SQL default
+  - `events` ⊆ `[INSERT, UPDATE, DELETE]`, in canonical order. It replaces the old `trigger_events` key in the catalog dict, the node and the golden.
+  - `parent_table`: the canonical `table:` id.
+  - Body: `inserted`/`deleted` → the parent table; `UPDATE(col)` / `COLUMNS_UPDATED()` → clause `update_check`.
+  - **Update guard**: when *every* write statement and EXEC of the trigger lies inside `IF UPDATE(a) [OR UPDATE(b) …]`, the trigger gets `update_columns = {a, b}`. Otherwise it is `null`, meaning it acts on any UPDATE.
+  - An EXEC inside a trigger gives the usual `exec_by` (callee → caller), **plus a forward `trigger_exec` (trigger → callee proc)** with the same `lines` / `arg_bindings`.
 
 ---
 
@@ -279,6 +289,7 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
 - **view / func:** `schemabound`.
 - **programs:** `has_select_star`, `has_dynamic_sql`, `uses_temp_tables`, `uses_table_vars`, `has_insert_exec`, `has_positional_insert`, `uses_synonyms`, `has_try_catch`.
 - **synonym:** `target`, `resolved`.
+- **trigger:** `timing` (`AFTER` | `INSTEAD_OF` | `BEFORE`), `events` (list), `parent_table` (`table:` id), `update_columns` (list | null).
 
 **Edges**
 | kind | provider → consumer | attrs |
@@ -298,9 +309,13 @@ ColRef = column:<id> | ocol:<id>        # always canonical; never an alias
 | `app_writes` | table / column → app method / function | `op`, `api`, `lines`, `via_entity`, `confidence_source`, `weight` |
 | `app_calls_proc` | proc → app method / function | `api`, `lines`, `param_bindings` (names passed), `positional_args` (count or null), `output_params`, `confidence_source`, `weight` |
 | `app_contains` | `cs_class` → `cs_method`; `py_module` → `py_class` / `py_function` | structural: HITS closure and UI grouping; **never traversed by the cascade** |
-| `has_constraint`, `has_column`, `fires`, `fk`/`fk_rev` | as before | |
+| `fires` | table → trigger | `timing`, `events`, `update_columns` |
+| `trigger_exec` | trigger → proc it EXECs (**forward**; triggers only) | `lines`, `arg_bindings`, `in_try_catch` |
+| `has_constraint`, `has_column`, `fk`/`fk_rev` | as before | |
 
 The core read/write relation is bipartite (entity ↔ program). `invokes` and `exec_by` are typed program→program shortcuts, and ocols keep view/TVF/proc result chains bipartite.
+
+`trigger_exec` is the only program → program edge pointing caller → callee. It exists for the trigger-chain rules (§5.3), not for call impact. HITS ignores it, because `exec_by` already gives the call closure.
 
 **App edges always point SQL → app** (provider → consumer), including `app_writes`, which records a dependency, not the direction values flow. Application code never provides anything to a SQL node, so **adding application files cannot change any SQL node's hop or severity** (asserted in §10.7-G).
 
@@ -443,7 +458,8 @@ BFS from the event target over provider→consumer edges.
   | `exec_by` (callee → caller) | call |
   | `app_maps_entity`, `app_reads`, `app_writes`, `app_calls_proc` → application node | app (§10.4) |
   | `fk` (constraint events) | schema |
-  | `writes→fires`, and whole-table stale-data paths | data; only with `data_paths=true` |
+  | `writes → fires`, `trigger_exec`, INSTEAD OF interception (trigger chains, §5.3) | data; **on by default** |
+  | stale-data reader paths (readers of columns a hard program writes) | data; only with `data_paths=true` |
 
   The data path runs through the writer: `[column, writer program, persisted column, reader]`. It is followed by default only for value-changing events (TYPE_CHANGE, NULLABILITY_TIGHTENED). For DROP/RENAME the values don't change, the writer just fails; that is the stale-data path. M5 interprets stale data as the readers of the **columns a hard program writes**, not of the whole table (otherwise every reader of `dbo.orders` would join b2_03).
 
@@ -458,7 +474,7 @@ BFS from the event target over provider→consumer edges.
   - `literal_type_conflict`: a *direct* column whose type follows the source, compared with or assigned a literal that won't convert. Declared `#temp`/`@table` columns and variables keep their own types, so `IF @last = 'Shipped'` is not a conflict.
   - `param_type_conflict`: the column against a variable or parameter of another type family, or a shorter string. This includes EXEC, UDF and TVF arguments.
   - `implicit_conversion` / `precision_overflow_risk`: values written into catalog columns or declared locals of another family, or of a narrower type.
-- **Call-chain direction**: impact flows **callee → caller only**. A caller's breakage never affects the procs it calls; `usp_writeauditentry` is asserted *not* to be in the radius.
+- **Call-chain direction**: impact flows **callee → caller only**. A caller's breakage never affects the procs it calls; `usp_writeauditentry` is asserted *not* to be in the radius. The one exception is a trigger's `trigger_exec` (§5.3). It reaches the callee as a *data* path and never makes the callee hard.
 - **Application nodes** (§10.4):
   - Each application node reached adds one hop.
   - Application nodes are leaves: propagation never continues from them.
@@ -490,6 +506,38 @@ BFS from the event target over provider→consumer edges.
 | DROP_OBJECT | `schema_bound` dependents (added in M5) |
 
 Synonyms never block; they bind late. Each blocker is `{node_id, reason, remediation_hint}`. These behaviours are validated by the optional SQL Server oracle suite (§8.3-E).
+
+### 5.3 Trigger cascades (`cascade.py`)
+**Firing rule (op matching).** At every hop Spire looks at the actual write `op` of the program on the target table, not the event that fired the upstream trigger.
+- An `INSERT` / `UPDATE` / `DELETE` write on table T fires each trigger on T whose `events` contain that op.
+- `MERGE`, or an unresolved op, conservatively fires every trigger on T.
+- An `UPDATE` reaches a trigger with an `update_columns` guard only if the written columns intersect it. A table-level write counts as intersecting.
+- Direct recursion does not fire: a trigger writing its own parent table does not re-fire itself (`RECURSIVE_TRIGGERS` is OFF by default). An INSTEAD OF trigger writing its own table fires that table's AFTER triggers, not itself.
+
+**When a chain step is taken.** Each step adds one hop.
+
+| From node X | Step | Cause / severity |
+|---|---|---|
+| X derives affected values into a column of T (value events) | matching triggers on T | `trigger_data`: soft, data path `[…, X, column, trigger]` |
+| X is hard, or X was reached by `trigger_not_fired` | matching triggers on T for each write of X | `trigger_not_fired`: soft, data, path `[…, X, table, trigger]` (the trigger no longer fires, so its own effects stop) |
+| X is a trigger that is hard, reached by `trigger_not_fired`, or passes an argument deriving from an affected value | `trigger_exec` → proc P | `invoked_by_trigger`: at most soft, data. P's own writes then follow the two rows above |
+| X is an `INSTEAD_OF`/`BEFORE` trigger on T that is hard or not fired | `AFTER` triggers on T with overlapping events | `intercepted`: soft, flag `intercepted_by_instead_of`, path `[…, X, table:T, after_trigger]` |
+
+Procs reached by `trigger_exec` never propagate callee → caller from that path. Their other callers are not reached.
+
+**Timing semantics (flags; no new hops in v1).**
+- **AFTER**, hard: flag `rolls_back_writer`. The base DML runs first; a failure in the trigger, unless it is inside TRY/CATCH in the writer, rolls back the writer's whole transaction. Evidence lists the writers of `parent_table` whose op matches. They are shown in the card and given as an LLM fact, but not added as hops.
+- **INSTEAD_OF / BEFORE**, hard: flag `dml_intercepted`. The trigger replaces the DML, so no row reaches the table or its AFTER triggers. Downstream AFTER triggers are reached by the `intercepted` rule above.
+- Triggers never become **blockers**: they don't stop DDL. Timing is reported through flags and the node's `trigger` block.
+
+**Cycle / recursion guard.**
+- Chain steps keep a visited set of `(trigger_id, firing_op)`, so each pair is expanded once and the minimum hop wins.
+- A step whose target is already on the current path records a cycle. `BlastRadius` gets `cycle_detected: bool` and `cycles: [[node ids]]`, and both appear in `/blast-radius` and `graph-view`. Triggers in a cycle get the flag `recursive_trigger_chain`. SQL Server stops nesting at 32 levels; the reason text notes this.
+
+**Invariants.**
+- The 9 existing `b2_*` events (Batch 1 has a single trigger) keep their hand-authored hops, severities and paths.
+- If enabling chains by default changes any of them, implementation stops and reports it. The expected files are not edited.
+- App-code results are unchanged.
 
 ---
 
@@ -535,8 +583,11 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | **M14** App API, UI & docs | ingest/search/counts, language chips, `C#`/`Py` badges, syntax highlighting, folder picker; README / CLAUDE.md | api_ui additions; E2E step 9 |
 | **M15** Graph-view & vector-map API | `api/graph_view.py` (payload + Mermaid), `vector/projection.py` (PCA, k-means, coupling), routes, `vector_map` settings | api_ui groups D–E (§11.4) |
 | **M16** Graph & vector UI | `static/vendor/` (Cytoscape.js + MANIFEST), Cards / Graph / Vector map tabs, layouts, encodings, filters, inspector sync, PNG/Mermaid export | api_ui group B additions; E2E steps 10–11; manual checklist |
+| **M17** Trigger timing + graph | `catalog.py` timing/`events`/`FOR`/`BEFORE` warning, update guard (`segments.py`/`lineage.py`), `builder.py` `fires` attrs + `trigger_exec`, `model.py` edge kind, `ranking.py` ignores `trigger_exec`; hand edit of `batch1_catalog.json` (`trigger_events` → `events`, `+timing: AFTER`) | trigger groups A–B (§8.3-I); parser suite unchanged otherwise |
+| **M18** Trigger cascade | `cascade.py` §5.3 rules, cycle guard, `BlastRadius.cycle_detected`/`cycles`, flags; `tests/fixtures/triggers/**`, `expected/trg_b2_*.json` (§8.5) | trigger groups C–F; all 9 `b2_*` + app suites unchanged |
+| **M19** Trigger surfacing | `graph_view.py` (`fires`/`trigger_exec`/interception labels, Mermaid), node `trigger` block in the API, timing badge + cycle banner in the UI, Qdrant payload `trigger_timing`/`trigger_events`/`parent_table`, LLM trigger facts (`PROMPT_VERSION` → `audit-v3`) | trigger group G; api_ui additions; E2E step 12 |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [x] M16
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [x] M16 · [x] M17 · [ ] M18 · [ ] M19
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 
@@ -1176,6 +1227,16 @@ GO
   - b2_06 with sample rows (`Status='Open'`) also confirms the `literal_type_conflict` runtime error by executing `usp_GetOrdersByStatus 'Open'` after the type change, with the blockers dropped inside the transaction.
   - Hop-1 sets are compared with `sys.dm_sql_referencing_entities`.
 
+- **I `test_trigger_cascade.py`** (§5.3; fixtures §8.5):
+  - **A TestTriggerTiming**: timing, events and parent table for every fixture trigger, including `FOR` → AFTER; `BEFORE` → `non_tsql_trigger_timing`; `update_columns` guard detected, and null when a write sits outside the IF.
+  - **B TestTriggerGraph**: `fires` attrs; `trigger_exec` only from triggers; `exec_by` still present; HITS unaffected by `trigger_exec`; `hits_scores.json` unchanged.
+  - **C TestCrossEventChains**: t01, t04, parametrized over `expected/trg_b2_*.json`.
+  - **D TestTriggerProcChain**: t02 (callee → caller invariant kept for `usp_ManualSync`).
+  - **E TestTimingSemantics**: t03, plus `rolls_back_writer` evidence lists the matching writers.
+  - **F TestTriggerCycles**: t05 terminates within one BFS; `cycles` contents; `(trigger, op)` visited once; a self-writing trigger does not re-fire.
+  - **G TestTriggerSurfacing** (M19): graph-view edge kinds and labels (`fires on INSERT · AFTER`, `EXEC line N (trigger)`); Mermaid is valid; the API `trigger` block and `cycle_detected`; the prompt contains the timing facts.
+  - **Regression**: all 9 `b2_*` and 4 `app_b2_*` expectations pass unchanged.
+
 ### 8.4 Manual UI verification
 Run `uvicorn spire.api.app:app --reload` with real services:
 - repeat the E2E steps by hand
@@ -1183,6 +1244,38 @@ Run `uvicorn spire.api.app:app --reload` with real services:
 - stop Ollama and check the heuristic fallback, Pending Ollama badges and Resume
 - check keyboard navigation
 - record the `setup_env --warmup` timings (load time, prompt tokens/s, generation tokens/s) in `claud_processing_notes.md` so timeouts can be re-tuned
+
+### 8.5 Trigger fixture suite — `tests/fixtures/triggers/` (§5.3)
+`tests/fixtures/triggers/batch1/` is a separate schema, so the existing fixtures stay untouched.
+
+| Object | Definition (abridged) |
+|---|---|
+| tables | `TableA(Id, Status varchar(20), Amount decimal(12,2))`, `TrackingTable(Id, AId, Status varchar(20))`, `SummaryTable(Id, Status varchar(20), Cnt int)`, `SummaryLog`, `AuditTable(Id, AId, Note nvarchar(100))`, `AuditCounter`, `Ledger(Id, Amount)`, `TableRoot/TableStage/TableLeaf(Id, Code varchar(20))`, `LeafLog`, `Inbox(Id, Payload varchar(50), ReceivedAt)`, `Outbox`, `Ping(Id, Val int)`, `Pong(Id, Val int)` |
+| `trg_A_AfterUpdate` | `ON TableA AFTER UPDATE`; `IF UPDATE(Status)` → `INSERT TrackingTable … FROM inserted` |
+| `trg_A_AfterDelete` | `ON TableA AFTER DELETE` → `INSERT AuditTable(AId, Note) SELECT d.Id, d.Status FROM deleted d` |
+| `trg_Tracking_AfterInsert` | `ON TrackingTable AFTER INSERT` → `UPDATE s SET s.Status = i.Status … SummaryTable s JOIN inserted i` |
+| `trg_Tracking_AfterDelete` | `ON TrackingTable AFTER DELETE` (must **not** be reached by INSERT chains) |
+| `trg_Summary_AfterUpdate` | `ON SummaryTable FOR UPDATE` → `INSERT SummaryLog` (checks that `FOR` = AFTER) |
+| `trg_Audit_AfterInsert` | `ON AuditTable AFTER INSERT` → `UPDATE AuditCounter` |
+| `usp_PostAmount` / `usp_PostStatus` | read `Ledger.Amount`; `UPDATE TableA SET Amount = …` / `SET Status = …` |
+| `trg_Root` | `ON TableRoot AFTER UPDATE`; `SELECT @code = i.Code FROM inserted i; EXEC dbo.usp_SyncStage @Code = @code` |
+| `usp_SyncStage` | `INSERT TableStage(Code) VALUES (@Code)`; also called by the plain proc `usp_ManualSync` |
+| `trg_Stage_AfterInsert` | `ON TableStage AFTER INSERT` → `UPDATE l SET l.Code = i.Code FROM TableLeaf l JOIN inserted i` |
+| `trg_Leaf_AfterUpdate` | `ON TableLeaf AFTER UPDATE` → `INSERT LeafLog` |
+| `trg_Inbox_InsteadOfInsert` | `ON Inbox INSTEAD OF INSERT` → `INSERT Inbox(Payload) SELECT i.Payload …; INSERT Outbox …` |
+| `trg_Inbox_AfterInsert` | `ON Inbox AFTER INSERT` → `UPDATE Inbox SET ReceivedAt = …` (does not read `Payload`) |
+| `trg_Outbox_BeforeInsert` | `ON Outbox BEFORE INSERT` (lenient; catalog warning) |
+| `trg_Ping_AfterUpdate` / `trg_Pong_AfterUpdate` | update each other's `Val` from `inserted.Val` |
+
+`tests/fixtures/triggers/batch2/` and `expected/trg_b2_*.json` are hand-authored from these tables. In Hop 3+, `ᵇ` means hop 3 and `ᶜ` means hop 4.
+
+| Event | Hop 1 | Hop 2 | Hop 3+ | Also asserted |
+|---|---|---|---|---|
+| **t01** `ALTER COLUMN TableA.Status INT NULL` (cross-event, value) | `trg_A_AfterUpdate`, `trg_A_AfterDelete` (soft) | `trg_Tracking_AfterInsert` (data, `trigger_data`), `trg_Audit_AfterInsert` (data) | `trg_Summary_AfterUpdate`ᵇ (data) | forbidden: `trg_Tracking_AfterDelete` |
+| **t02** `sp_rename 'dbo.TableRoot.Code'` (trigger → proc → trigger) | `trg_Root` (hard, `rolls_back_writer`) | `usp_SyncStage` (soft, `invoked_by_trigger`, data) | `trg_Stage_AfterInsert`ᵇ, `trg_Leaf_AfterUpdate`ᶜ (`trigger_not_fired`) | forbidden: `usp_ManualSync` |
+| **t03** `ALTER TABLE Inbox DROP COLUMN Payload` (INSTEAD OF) | `trg_Inbox_InsteadOfInsert` (hard, `dml_intercepted`) | `trg_Inbox_AfterInsert` (soft, `intercepted_by_instead_of`), `trg_Outbox_BeforeInsert` (`trigger_not_fired`) | — | timing values on the nodes |
+| **t04** `sp_rename 'dbo.Ledger.Amount'` (AFTER + update guard + mixed ops) | `usp_PostAmount`, `usp_PostStatus` (hard) | `trg_A_AfterUpdate`, reached only from `usp_PostStatus` | `trg_Tracking_AfterInsert`ᵇ, `trg_Summary_AfterUpdate`ᶜ | forbidden path: `usp_PostAmount → trg_A_AfterUpdate` (guard `{status}`) |
+| **t05** `ALTER COLUMN Ping.Val BIGINT` (mutual cycle) | `trg_Ping_AfterUpdate` | `trg_Pong_AfterUpdate` | — | `cycle_detected: true`; both flagged `recursive_trigger_chain`; terminates |
 
 ---
 

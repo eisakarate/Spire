@@ -30,7 +30,7 @@ vanilla JS UI.
 Windows with Git Bash or PowerShell; the virtualenv is `.venv`. Run tools through the venv's Python:
 
 ```sh
-.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~730 tests, no services)
+.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~780 tests, no services)
 .venv/Scripts/python -m pytest -q tests/test_cascade_engine.py -k "b2_06"   # a subset
 .venv/Scripts/python -m pytest -m integration    # needs Qdrant on :6333
 .venv/Scripts/python -m pytest -m live           # needs Ollama + qwen3:8b + nomic-embed-text
@@ -75,6 +75,10 @@ The pipeline, in the order the API's Batch 1 job runs it:
    - App kinds (`cs_class`, `cs_method`, `py_module`, `py_class`, `py_function`) sit in the program partition;
      `app_*` edges point SQL → app, and `app_contains` is structural only. `_AppPass` runs after the SQL BFS:
      app nodes are leaves with `path_kind="app"` and an `upstream_kind`.
+   - Triggers carry `timing` (`AFTER` | `INSTEAD_OF` | `BEFORE`), `events` and `update_columns` (the
+     `IF UPDATE(…)` guard, tracked by `segments`) on the node and on `fires`. A trigger's EXEC also gets a
+     forward `trigger_exec` (trigger → proc), the only caller → callee edge; it is for the trigger-chain rules
+     (PLAN.md §5.3) and HITS ignores it. Trigger fixtures live in `tests/fixtures/triggers/`.
 3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search; `vectors()` / `neighbors()` for the
    map), the Ollama embedder, and in-memory fakes. `projection` holds the numpy-only PCA (fixed sign
    convention), seeded k-means++ and `build_vector_map` (PLAN.md §11.2).
@@ -119,7 +123,8 @@ and `describe()` reports where each value came from.
 - **Node ids are canonical**: lowercased, unquoted, schema defaulting to `dbo`, with kind prefixes such as
   `table:`, `column:`, `proc:`, `ocol:dbo.p.rs1.col` and `temp:##x`. Resolution never creates nodes: anything
   outside the pass-1 catalog goes to `unresolved_refs`. `test_no_phantom_nodes` guards this.
-- **Call impact flows callee → caller only.** `exec_by` edges point from callee to caller.
+- **Call impact flows callee → caller only.** `exec_by` edges point from callee to caller. The one planned
+  exception is `trigger_exec` (trigger → proc), followed as a data path only (PLAN.md §5.3).
 - **Application code never changes SQL results.** SQL-node hops, severities, blockers and paths are identical
   with and without app files (asserted in `test_app_code_scanner.py` and `TestAppApi`). App ids keep source case
   (`cs_method:SpireSales.Data.OrderRepository.CountShipped`, `py_function:order_service.mark_shipped`).
@@ -139,6 +144,6 @@ and `describe()` reports where each value came from.
 
 ## Project notes
 
-- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M16, all done).
+- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M17 done; M18–M19, trigger cascades and their UI, open).
 - Decisions, measurements and gotchas per milestone go in
   [claud_processing_notes.md](claud_processing_notes.md), newest first. PLAN.md only gets the tick.

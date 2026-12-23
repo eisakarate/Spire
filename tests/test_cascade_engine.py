@@ -147,7 +147,8 @@ class TestGraphBuild:
         assert g.edge(ORDERS_STATUS, "constraint:dbo.df_orders_status", "has_constraint")["role"] == "key"
         assert g.edge("table:dbo.customers", "table:dbo.orders", "fk")["constraints"] == {"constraint:dbo.fk_orders_customers"}
         assert g.edge("column:dbo.customers.customerid", "constraint:dbo.fk_orders_customers", "has_constraint")["role"] == "ref"
-        assert g.edge("table:dbo.orders", "trigger:dbo.trg_orders_statusaudit", "fires")["events"] == {"UPDATE"}
+        fires = g.edge("table:dbo.orders", "trigger:dbo.trg_orders_statusaudit", "fires")
+        assert (fires["timing"], fires["events"], fires["update_columns"]) == ("AFTER", ["UPDATE"], ["status"])
 
     def test_synonyms(self, batch1_graph):
         g = batch1_graph

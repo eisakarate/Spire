@@ -150,6 +150,7 @@ class StatementLineage:
     invokes: list[UdfCall] = field(default_factory=list)
     dynamic: list[DynamicSql] = field(default_factory=list)
     comparisons: list[Comparison] = field(default_factory=list)
+    update_guard: frozenset[str] | None = None   # IF UPDATE(…) columns governing this statement (triggers)
 
     def write(self, target: str, op: str, line: int | None, derives: set[str] | frozenset[str] = frozenset(),
               *, positional: bool = False, via: frozenset[str] = frozenset()) -> None:
@@ -175,6 +176,7 @@ class ProgramLineage:
     return_refs: set[str] = field(default_factory=set)                   # scalar UDF return value
     missing_locals: set[str] = field(default_factory=set)
     inherited: set[str] = field(default_factory=set)                     # #temps resolved through callers
+    update_columns: list[str] | None = None   # triggers: every effect is under IF UPDATE(…) of these (§3.5)
 
     @property
     def calls(self) -> list[CallSite]:
@@ -1308,6 +1310,15 @@ class _Resolver:
 # ============================================================================================================
 
 
+def _update_columns(statements: list[StatementLineage]) -> list[str] | None:
+    """§3.5 update guard: the trigger's effects (catalog / ``##temp`` writes, procedure calls, dynamic SQL) all
+    sit under ``IF UPDATE(…)``: the union of their guard columns. Any unguarded effect, or none at all → None."""
+    effects = [s for s in statements if s.writes or s.calls or s.dynamic]
+    if not effects or any(s.update_guard is None for s in effects):
+        return None
+    return sorted(set().union(*(s.update_guard for s in effects)))
+
+
 class Analyzer:
     """Pass 2 over a catalog. ``analyze_all()`` or ``program(name)``; inline SQL via ``analyze_sql()``.
 
@@ -1430,6 +1441,8 @@ class Analyzer:
             def map_line(n: int | None, seg: Segment = seg) -> int | None:
                 return p.batch.file_line(seg.text_line(n)) if n else None
             pl.statements.append(self._statement(seg, ctx, map_line))
+        if p.kind == "trigger" and "UPDATE" in p.events:
+            pl.update_columns = _update_columns(pl.statements)
         pl.locals = dict(ctx.locals)
         pl.variables = dict(ctx.variables)
         pl.missing_locals = set(ctx.missing_locals) - set(ctx.inherited)
@@ -1465,7 +1478,7 @@ class Analyzer:
 
     def _statement(self, seg: Segment, ctx: ProgramContext, map_line: Callable[[int | None], int | None]) -> StatementLineage:
         lin = StatementLineage(seg.kind, map_line(1), map_line(seg.end_line - seg.line + 1), seg.text,
-                               in_try=seg.in_try, in_catch=seg.in_catch)
+                               in_try=seg.in_try, in_catch=seg.in_catch, update_guard=seg.update_guard)
         r = _Resolver(self, ctx, lin, map_line)
         text = seg.text
         if seg.kind == "CONDITION":
