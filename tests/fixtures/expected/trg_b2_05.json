@@ -1,0 +1,26 @@
+{
+ "file": "05_ping_to_bigint.sql",
+ "events": [
+  {
+   "type": "TYPE_CHANGE",
+   "target": "column:dbo.ping.val",
+   "flags": ["widening"],
+   "blockers": {},
+   "hops": {"1": ["trigger:dbo.trg_ping_afterupdate", "trigger:dbo.trg_pong_afterupdate"]},
+   "severity": {"trigger:dbo.trg_ping_afterupdate": "soft", "trigger:dbo.trg_pong_afterupdate": "soft"},
+   "flags_required": {
+    "trigger:dbo.trg_ping_afterupdate": ["recursive_trigger_chain", "trigger_data"],
+    "trigger:dbo.trg_pong_afterupdate": ["recursive_trigger_chain", "trigger_data"]
+   },
+   "needs_review": [],
+   "path_kind": {"trigger:dbo.trg_ping_afterupdate": "schema", "trigger:dbo.trg_pong_afterupdate": "schema"},
+   "required_paths": [
+    {"nodes": ["column:dbo.ping.val", "trigger:dbo.trg_ping_afterupdate", "column:dbo.pong.val",
+               "trigger:dbo.trg_pong_afterupdate"], "kind": "data"}
+   ],
+   "forbidden": [],
+   "forbidden_paths": [],
+   "cycles": [["trigger:dbo.trg_ping_afterupdate", "trigger:dbo.trg_pong_afterupdate", "trigger:dbo.trg_ping_afterupdate"]]
+  }
+ ]
+}

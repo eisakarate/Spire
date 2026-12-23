@@ -1,0 +1,50 @@
+{
+ "file": "04_ledger_rename.sql",
+ "events": [
+  {
+   "type": "RENAME_COLUMN",
+   "target": "column:dbo.ledger.amount",
+   "flags": [],
+   "blockers": {},
+   "hops": {"1": ["proc:dbo.usp_postamount", "proc:dbo.usp_poststatus"]},
+   "severity": {"proc:dbo.usp_postamount": "hard", "proc:dbo.usp_poststatus": "hard"},
+   "flags_required": {},
+   "needs_review": [],
+   "path_kind": {},
+   "required_paths": [],
+   "forbidden": ["trigger:dbo.trg_a_afterupdate", "trigger:dbo.trg_tracking_afterinsert"],
+   "forbidden_paths": [],
+   "cycles": [],
+   "with_data_paths": {
+    "hops": {
+     "1": ["proc:dbo.usp_postamount", "proc:dbo.usp_poststatus"],
+     "2": ["trigger:dbo.trg_a_afterupdate", "trigger:dbo.trg_a_afterdelete"],
+     "3": ["trigger:dbo.trg_tracking_afterinsert"],
+     "4": ["trigger:dbo.trg_summary_afterupdate"]
+    },
+    "path_kind": {
+     "trigger:dbo.trg_a_afterupdate": "data",
+     "trigger:dbo.trg_a_afterdelete": "data",
+     "trigger:dbo.trg_tracking_afterinsert": "data",
+     "trigger:dbo.trg_summary_afterupdate": "data"
+    },
+    "flags_required": {
+     "trigger:dbo.trg_a_afterupdate": ["trigger_not_fired"],
+     "trigger:dbo.trg_tracking_afterinsert": ["trigger_not_fired"],
+     "trigger:dbo.trg_summary_afterupdate": ["trigger_not_fired"]
+    },
+    "flags_forbidden": {"trigger:dbo.trg_a_afterdelete": ["trigger_not_fired"]},
+    "required_paths": [
+     {"nodes": ["column:dbo.ledger.amount", "proc:dbo.usp_poststatus", "table:dbo.tablea",
+                "trigger:dbo.trg_a_afterupdate"], "kind": "data"},
+     {"nodes": ["column:dbo.ledger.amount", "proc:dbo.usp_poststatus", "table:dbo.tablea",
+                "trigger:dbo.trg_a_afterupdate", "table:dbo.trackingtable", "trigger:dbo.trg_tracking_afterinsert",
+                "table:dbo.summarytable", "trigger:dbo.trg_summary_afterupdate"], "kind": "data"}
+    ],
+    "forbidden": ["trigger:dbo.trg_tracking_afterdelete", "trigger:dbo.trg_audit_afterinsert"],
+    "forbidden_paths": [["proc:dbo.usp_postamount", "trigger:dbo.trg_a_afterupdate"],
+                        ["proc:dbo.usp_postamount", "trigger:dbo.trg_a_afterdelete"]]
+   }
+  }
+ ]
+}

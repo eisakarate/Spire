@@ -16,7 +16,25 @@ hard view / func → ``references`` / ``invokes``        schema
 program → ``derives`` (``by`` it) → persisted column   data (value-changing events only: TYPE_CHANGE,
 → ``reads`` → program                                  NULLABILITY_TIGHTENED; ×0.8 in the impact score)
 hard program → ``writes`` → column → readers           data, only with ``data_paths=True`` (stale data)
+trigger chain steps (§5.3, below)                      data (on by default)
 =====================================================  ========================================================
+
+**Trigger chains** (PLAN.md §5.3). A write fires the triggers on its table whose ``events`` contain the write's
+op (MERGE or an unknown op fires all of them; an UPDATE must touch a guarded trigger's ``update_columns``; a
+trigger never re-fires itself, and an INSTEAD OF / BEFORE trigger writing its own table fires only that
+table's AFTER triggers). Every step is one hop, ``path_kind`` data:
+
+- ``trigger_data``: a program derives affected values into a column of T → the triggers that write fires.
+- ``trigger_not_fired``: a program that is hard, or that no longer runs (a trigger reached by this rule or by
+  ``intercepted``, a proc only a stopped trigger invokes), writes T → its triggers no longer fire.
+- ``invoked_by_trigger``: a stopped trigger, or one passing an affected value as an argument, → ``trigger_exec``
+  → the proc. At most soft; the proc never propagates to its callers from this path.
+- ``intercepted``: a stopped INSTEAD OF / BEFORE trigger → the AFTER triggers on its table with shared events.
+
+Steps form a step graph; a step back to a node it already reaches is a cycle (``cycle_detected`` /
+``cycles``, flag ``recursive_trigger_chain``). Nodes are expanded once, so chains always terminate. Hard
+triggers get ``rolls_back_writer`` (AFTER; ``trigger.rolls_back`` lists the writers) or ``dml_intercepted``
+(INSTEAD OF / BEFORE). Triggers are never blockers.
 
 **Propagation mode.** A *hard* node propagates object-level: every consumer is affected (all its ocols, all
 its callers). A *soft* node propagates column-precisely: only along ocols, persisted columns and contract
@@ -45,6 +63,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Iterable
 
+import networkx as nx
+
 from spire.code import typemap
 from spire.graph.blockers import Blocker, Info, find_blockers
 from spire.graph.model import APP_EDGES, APP_KINDS, W_WEAK, SpireGraph
@@ -66,6 +86,14 @@ APP_HARD_FLAGS = frozenset({"mapped_column_missing", "missing_required_column", 
                             "output_column_removed"})
 APP_WEAK = 0.5                      # heuristic app edges (§4.2): at most soft + needs_review
 _SHAPE_EVENTS = frozenset({"DROP_COLUMN", "RENAME_COLUMN", "DROP_TABLE", "RENAME_TABLE"})
+# §5.3 trigger chains
+TRIGGER_CAUSES = frozenset({"trigger_data", "trigger_not_fired", "invoked_by_trigger", "intercepted"})
+_OP_EVENT = {"insert": "INSERT", "insert_exec": "INSERT", "output_into": "INSERT", "update": "UPDATE",
+             "delete": "DELETE"}
+_NO_FIRE = frozenset({"truncate", "select_into"})     # TRUNCATE fires no trigger; SELECT INTO creates the table
+_ALL_EVENTS = frozenset({"INSERT", "UPDATE", "DELETE"})
+_INTERCEPTING = frozenset({"INSTEAD_OF", "BEFORE"})
+NESTING_LIMIT = 32
 
 
 @dataclass(frozen=True)
@@ -98,6 +126,7 @@ class ImpactNode:
     impact: float = 0.0
     resolved_refs: list[dict] = field(default_factory=list)
     reach_weight: float = 0.0           # app nodes: the strongest app edge that reached the node
+    trigger: dict | None = None         # trigger nodes: timing, events, parent_table, update_columns, rolls_back
 
     @property
     def path_kind(self) -> str:
@@ -124,6 +153,7 @@ class ImpactNode:
             "resolved_refs": self.resolved_refs,
             "source_file": n.get("source_file"), "start_line": n.get("start_line"), "end_line": n.get("end_line"),
             "language": n.get("language", "sql"), "upstream_kind": self.upstream_kind,
+            **({"trigger": self.trigger} if self.trigger is not None else {}),
         }
 
 
@@ -137,6 +167,11 @@ class BlastRadius:
     target_authority: float | None
     params: dict
     warnings: list[str] = field(default_factory=list)
+    cycles: list[list[str]] = field(default_factory=list)   # trigger chain cycles, each closed (first == last)
+
+    @property
+    def cycle_detected(self) -> bool:
+        return bool(self.cycles)
 
     def hop_sets(self) -> dict[int, set[str]]:
         out: dict[int, set[str]] = {}
@@ -165,7 +200,8 @@ class BlastRadius:
             "event": self.event.to_dict(), "target_authority": self.target_authority,
             "blockers": [b.to_dict() for b in self.blockers], "info": [i.to_dict() for i in self.info],
             "hops": buckets, "edges": [list(e) for e in self.edges()], "params": self.params,
-            "warnings": list(self.warnings),
+            "warnings": list(self.warnings), "cycle_detected": self.cycle_detected,
+            "cycles": [list(c) for c in self.cycles],
         }
 
 
@@ -183,6 +219,11 @@ class _Cascade:
         self.new_type = (ev.after or {}).get("data_type") if ev.type == "TYPE_CHANGE" else None
         self.extra: dict[str, dict[str, set[int]]] = {}   # seed flags (OBJECT_REDEFINED, constraints, ADD_COLUMN)
         self.data_cols: dict[str, CascadePath] = {}       # persisted columns a data path changed (app pass)
+        self.not_run: set[str] = set()                    # programs a trigger chain stops (§5.3)
+        self.chained: set[tuple[str, str]] = set()        # (node, "run" | "stopped") trigger steps taken
+        self.steps = nx.DiGraph()                         # trigger chain steps, for the cycle guard
+        self.fired: set[tuple[str, str, str]] = set()     # (source, trigger, firing op) visited
+        self.cycles: list[list[str]] = []
 
     # --- bookkeeping ------------------------------------------------------------------------------------
     def pl(self, node: str) -> ProgramLineage | None:
@@ -219,6 +260,8 @@ class _Cascade:
         if self.ev.hard:
             hard_causes.add("direct")
         if imp.causes & hard_causes or imp.flags & HARD_FLAGS:
+            if imp.kind == "proc" and "invoked_by_trigger" in imp.causes and imp.causes <= TRIGGER_CAUSES:
+                return "soft"   # §5.3: a proc reached only through trigger_exec is at most soft
             return "hard"
         return "soft"
 
@@ -449,6 +492,8 @@ class _Cascade:
     def expand(self, node: str) -> None:
         imp = self.nodes[node]
         sev = self.severity(imp)
+        if imp.kind in _PROGRAMS:
+            self.trigger_steps(imp, sev)
         if imp.expanded_as == sev or imp.expanded_as == "hard":
             return
         imp.expanded_as = sev
@@ -504,8 +549,8 @@ class _Cascade:
         if (imp.kind == "proc" and info.get("rs_wildcard") and self.ev.type in _SHAPE_EVENTS and any(
                 o in self.aff for o in sg.consumers(x, "produces") if sg.node(o).get("ocol_kind") == "result_set")):
             self.shape_changed.add(x)
-        # callers of a hard proc
-        if hard and imp.kind == "proc":
+        # callers of a hard proc (never from a proc only a trigger's EXEC reached: §5.3)
+        if hard and imp.kind == "proc" and not imp.causes <= TRIGGER_CAUSES:
             for _, c, d in sg.g.out_edges(x, data=True):
                 if d["kind"] == "exec_by":
                     caught = bool(d.get("in_try_catch"))
@@ -533,6 +578,13 @@ class _Cascade:
                         if rd["kind"] == "reads" and r != x:
                             self.reach(r, hop + 1, path.nodes + (pc, r), "data",
                                        path.weight * rd.get("weight", 1.0), "data")
+                    wd = sg.edge(x, pc, "writes")
+                    table = sg.node(pc).get("table")
+                    if wd is not None and table:
+                        events = self._events(wd.get("op") or ())
+                        col = sg.node(pc).get("column")
+                        for trg, op in self.fires(table, events, {col} if col else None, x):
+                            self.chain(x, trg, op, hop + 1, path.nodes + (pc, trg), path.weight, "trigger_data")
         # stale data: a hard writer no longer refreshes what it writes
         if hard and self.data_paths:
             for _, pc, d in sg.g.out_edges(x, data=True):
@@ -542,10 +594,153 @@ class _Cascade:
                     if rd["kind"] == "reads" and r != x:
                         self.reach(r, hop + 1, path.nodes + (pc, r), "data", path.weight * rd.get("weight", 1.0),
                                    "stale_data")
-                table = sg.node(pc).get("table")
-                for trg in (sg.consumers(table, "fires") if table else []):
-                    if trg != x:
-                        self.reach(trg, hop + 1, path.nodes + (pc, trg), "data", path.weight, "stale_data")
+                # (its triggers no longer firing is a §5.3 chain step: trigger_steps)
+
+    # --- trigger chains (§5.3) ----------------------------------------------------------------------------
+    @staticmethod
+    def _events(ops: Iterable[str]) -> frozenset[str]:
+        """The trigger events a write's ops fire: MERGE and unknown ops fire every event."""
+        out: set[str] = set()
+        for op in ops:
+            if op in _NO_FIRE:
+                continue
+            ev = _OP_EVENT.get(op)
+            if ev is None:
+                return _ALL_EVENTS
+            out.add(ev)
+        return frozenset(out)
+
+    def table_writes(self, x: str) -> dict[str, tuple[frozenset[str], set[str] | None]]:
+        """Persisted tables ``x`` writes → (events fired, written column names; None: table level)."""
+        out: dict[str, tuple[set[str], set[str] | None]] = {}
+        for _, w, d in self.sg.g.out_edges(x, data=True):
+            if d["kind"] != "writes":
+                continue
+            n = self.sg.node(w)
+            if n["kind"] == "table":
+                table, col = w, None
+            elif n["kind"] == "column" and n.get("table"):
+                table, col = n["table"], n.get("column")
+            else:
+                continue
+            events = self._events(d.get("op") or ())
+            if not events:
+                continue
+            evs, cols = out.setdefault(table, (set(), set()))
+            evs |= events
+            if col is None or cols is None:
+                out[table] = (evs, None)
+            else:
+                cols.add(col)
+        return {t: (frozenset(e), c) for t, (e, c) in out.items()}
+
+    def fires(self, table: str, events: frozenset[str], cols: set[str] | None,
+              writer: str) -> list[tuple[str, str]]:
+        """The triggers on ``table`` a write by ``writer`` fires, with the firing op (§5.3 firing rule)."""
+        sg = self.sg
+        w = sg.node(writer)
+        own = w.get("kind") == "trigger" and w.get("parent_table") == table
+        out = []
+        for trg in sorted(sg.consumers(table, "fires")):
+            if trg == writer:
+                continue   # RECURSIVE_TRIGGERS is OFF: no direct recursion
+            t = sg.node(trg)
+            if own and w.get("timing") in _INTERCEPTING and t.get("timing") in _INTERCEPTING:
+                continue   # an INSTEAD OF trigger's own write reaches the table's AFTER triggers only
+            hit = set(events) & set(t.get("events") or ())
+            guard = t.get("update_columns")
+            if "UPDATE" in hit and guard and cols is not None and not cols & set(guard):
+                hit.discard("UPDATE")
+            for op in sorted(hit):
+                out.append((trg, op))
+        return out
+
+    def stopped(self, imp: ImpactNode, sev: str) -> bool:
+        """The program no longer runs (or fails): the triggers its writes would fire do not fire."""
+        return sev == "hard" or imp.node_id in self.not_run
+
+    def chain(self, src: str, target: str, op: str, hop: int, path: tuple[str, ...], weight: float, cause: str,
+              *, stops: bool = False) -> None:
+        """One §5.3 chain step; records the step for the cycle guard."""
+        if (src, target, op) in self.fired:
+            return
+        self.fired.add((src, target, op))
+        if target in self.steps and src in self.steps and nx.has_path(self.steps, target, src):
+            cyc = nx.shortest_path(self.steps, target, src) + [target]
+            k = cyc.index(min(cyc[:-1]))
+            norm = cyc[k:-1] + cyc[:k] + [cyc[k]]
+            if norm not in self.cycles:
+                self.cycles.append(norm)
+        self.steps.add_edge(src, target)
+        if hop > self.max_hops or target not in self.sg or target == self.ev.target:
+            return
+        self.reach(target, hop, path, "data", weight, cause)
+        if stops and target not in self.not_run:
+            self.not_run.add(target)
+            imp = self.nodes.get(target)
+            if imp is not None and imp.expanded_as is not None:
+                self.queue.append(target)   # expanded before it stopped: take its stopped steps now
+
+    def trigger_steps(self, imp: ImpactNode, sev: str) -> None:
+        sg, x = self.sg, imp.node_id
+        stopped = self.stopped(imp, sev)
+        mode = "stopped" if stopped else "run"
+        if (x, mode) in self.chained or not imp.paths:
+            return
+        self.chained.add((x, mode))
+        path = self.best_path(imp)
+        hop = imp.hop
+        node = sg.node(x)
+        is_trg = imp.kind == "trigger"
+        # a chain starts at a trigger: a hard non-trigger writer's triggers are a stale-data path (data_paths)
+        in_chain = is_trg or x in self.not_run
+        intercepting = is_trg and node.get("timing") in _INTERCEPTING
+        if stopped and (in_chain or self.data_paths):
+            for table, (events, cols) in sorted(self.table_writes(x).items()):
+                if intercepting and table == node.get("parent_table"):
+                    continue   # its own table: the AFTER triggers are reached by ``intercepted`` below
+                for trg, op in self.fires(table, events, cols, x):
+                    self.chain(x, trg, op, hop + 1, path.nodes + (table, trg), path.weight, "trigger_not_fired",
+                               stops=True)
+            if intercepting and node.get("parent_table"):
+                table = node["parent_table"]
+                mine = set(node.get("events") or ())
+                for trg in sorted(sg.consumers(table, "fires")):
+                    t = sg.node(trg)
+                    if trg == x or t.get("timing") != "AFTER":
+                        continue
+                    for op in sorted(mine & set(t.get("events") or ())):
+                        self.chain(x, trg, op, hop + 1, path.nodes + (table, trg), path.weight, "intercepted",
+                                   stops=True)
+        if is_trg:
+            pl = self.pl(x)
+            passes = {s.callee_id for s in (pl.calls if pl else ())
+                      if any(a.derives & set(self.aff) for a in s.args)}
+            for _, p, d in sg.g.out_edges(x, data=True):
+                if d["kind"] == "trigger_exec" and (stopped or p in passes):
+                    self.chain(x, p, "EXEC", hop + 1, path.nodes + (p,), path.weight, "invoked_by_trigger",
+                               stops=stopped)
+
+    def settle_trigger(self, imp: ImpactNode) -> None:
+        """The node's ``trigger`` block and its timing flags (§5.3 timing semantics; no hops)."""
+        sg, x = self.sg, imp.node_id
+        n = sg.node(x)
+        timing, events, table = n.get("timing"), list(n.get("events") or ()), n.get("parent_table")
+        block = {"timing": timing, "events": events, "parent_table": table,
+                 "update_columns": n.get("update_columns"), "rolls_back": []}
+        if imp.severity == "hard" and timing == "AFTER":
+            writers = set()
+            for w in self.m.programs:
+                if w == x or w not in sg:
+                    continue
+                tw = self.table_writes(w).get(table) if table else None
+                if tw and any(t == x for t, _ in self.fires(table, tw[0], tw[1], w)):
+                    writers.add(w)
+            block["rolls_back"] = sorted(writers)
+            self.flag(imp, "rolls_back_writer")
+        elif imp.severity == "hard" and timing in _INTERCEPTING:
+            self.flag(imp, "dml_intercepted")
+        imp.trigger = block
 
     def run(self) -> None:
         self.seed()
@@ -561,12 +756,24 @@ class _Cascade:
     def finish(self) -> None:
         for imp in self.nodes.values():   # settle shape changes before severities depend on them
             self.assess(imp)
+        in_cycle = {n for c in self.cycles for n in c}
+        for n in sorted(in_cycle):
+            imp = self.nodes.get(n)
+            if imp is not None and imp.kind == "trigger":
+                self.flag(imp, "recursive_trigger_chain")
+        for c in self.cycles:
+            self.warnings.append(f"trigger cycle {' → '.join(c)}: SQL Server stops nested triggers at "
+                                 f"{NESTING_LIMIT} levels (the statement then fails)")
         for imp in self.nodes.values():
             imp.severity = self.severity(imp)
             if "call_caught" in imp.causes and imp.severity == "soft":
                 self.flag(imp, "caught_by_try")
-            if imp.causes & {"data", "stale_data"}:
+            if imp.causes & ({"data", "stale_data"} | TRIGGER_CAUSES):
                 self.flag(imp, "data_path")
+            for cause in sorted(imp.causes & TRIGGER_CAUSES):
+                self.flag(imp, "intercepted_by_instead_of" if cause == "intercepted" else cause)
+            if imp.kind == "trigger":
+                self.settle_trigger(imp)
             if "direct_weak" in imp.causes or any(p.weight <= W_WEAK for p in imp.paths if p.hop == imp.hop):
                 imp.needs_review = True
             hub = self.sg.node(imp.node_id).get("hits_hub") or 0.0
@@ -813,7 +1020,9 @@ def blast_radius(sg: SpireGraph, model: Batch1Model, ev: MutationEvent, *, max_h
         c.warnings.append(f"event target {ev.target} is not in the Batch 1 graph")
     auth = sg.node(ev.target).get("hits_authority") if ev.target in sg else None
     return BlastRadius(ev, blockers, info, c.nodes, dict(c.aff), auth,
-                       {"max_hops": max_hops, "decay": decay, "data_paths": data_paths}, c.warnings)
+                       {"max_hops": max_hops, "decay": decay, "data_paths": data_paths}, c.warnings,
+                       [list(x) for x in c.cycles])
 
 
-__all__ = ["APP_HARD_FLAGS", "BlastRadius", "CascadePath", "DATA_FACTOR", "DECAY", "ImpactNode", "MAX_HOPS", "blast_radius"]
+__all__ = ["APP_HARD_FLAGS", "BlastRadius", "CascadePath", "DATA_FACTOR", "DECAY", "ImpactNode", "MAX_HOPS",
+           "NESTING_LIMIT", "TRIGGER_CAUSES", "blast_radius"]

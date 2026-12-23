@@ -458,8 +458,8 @@ BFS from the event target over provider→consumer edges.
   | `exec_by` (callee → caller) | call |
   | `app_maps_entity`, `app_reads`, `app_writes`, `app_calls_proc` → application node | app (§10.4) |
   | `fk` (constraint events) | schema |
-  | `writes → fires`, `trigger_exec`, INSTEAD OF interception (trigger chains, §5.3) | data; **on by default** |
-  | stale-data reader paths (readers of columns a hard program writes) | data; only with `data_paths=true` |
+  | `writes → fires`, `trigger_exec`, INSTEAD OF interception (trigger chains, §5.3), once the chain is in a trigger | data; **on by default** |
+  | stale-data paths of a hard non-trigger program: readers of what it writes, and the triggers its writes no longer fire (the head of a `trigger_not_fired` chain) | data; only with `data_paths=true` |
 
   The data path runs through the writer: `[column, writer program, persisted column, reader]`. It is followed by default only for value-changing events (TYPE_CHANGE, NULLABILITY_TIGHTENED). For DROP/RENAME the values don't change, the writer just fails; that is the stale-data path. M5 interprets stale data as the readers of the **columns a hard program writes**, not of the whole table (otherwise every reader of `dbo.orders` would join b2_03).
 
@@ -519,7 +519,7 @@ Synonyms never block; they bind late. Each blocker is `{node_id, reason, remedia
 | From node X | Step | Cause / severity |
 |---|---|---|
 | X derives affected values into a column of T (value events) | matching triggers on T | `trigger_data`: soft, data path `[…, X, column, trigger]` |
-| X is hard, or X was reached by `trigger_not_fired` | matching triggers on T for each write of X | `trigger_not_fired`: soft, data, path `[…, X, table, trigger]` (the trigger no longer fires, so its own effects stop) |
+| X is hard, or X was reached by `trigger_not_fired` | matching triggers on T for each write of X | `trigger_not_fired`: soft, data, path `[…, X, table, trigger]` (the trigger no longer fires, so its own effects stop). **Chain head:** when X is a hard *non-trigger* program (not itself reached through a chain), this step is a stale-data path and needs `data_paths=true` (M18 decision, below) |
 | X is a trigger that is hard, reached by `trigger_not_fired`, or passes an argument deriving from an affected value | `trigger_exec` → proc P | `invoked_by_trigger`: at most soft, data. P's own writes then follow the two rows above |
 | X is an `INSTEAD_OF`/`BEFORE` trigger on T that is hard or not fired | `AFTER` triggers on T with overlapping events | `intercepted`: soft, flag `intercepted_by_instead_of`, path `[…, X, table:T, after_trigger]` |
 
@@ -537,6 +537,7 @@ Procs reached by `trigger_exec` never propagate callee → caller from that path
 **Invariants.**
 - The 9 existing `b2_*` events (Batch 1 has a single trigger) keep their hand-authored hops, severities and paths.
 - If enabling chains by default changes any of them, implementation stops and reports it. The expected files are not edited.
+- **M18 outcome.** Fully default chains moved 2 of the 9: `b2_01[0]` and `b2_04[1]` each gained `trg_orders_statusaudit` (soft, hop 4 / hop 3), because `usp_runnightlyorderetl` turns hard and runs `UPDATE Orders SET Status`. User decision: **chains start at triggers.** A hard non-trigger writer → its triggers stays a stale-data path behind `data_paths` (as the old `writes → fires` step was). Every step from a trigger, or from a proc a stopped trigger invokes, is on by default. An INSTEAD OF / BEFORE trigger's writes to its own table reach the AFTER triggers only through `intercepted`.
 - App-code results are unchanged.
 
 ---
@@ -587,7 +588,7 @@ Procs reached by `trigger_exec` never propagate callee → caller from that path
 | **M18** Trigger cascade | `cascade.py` §5.3 rules, cycle guard, `BlastRadius.cycle_detected`/`cycles`, flags; `tests/fixtures/triggers/**`, `expected/trg_b2_*.json` (§8.5) | trigger groups C–F; all 9 `b2_*` + app suites unchanged |
 | **M19** Trigger surfacing | `graph_view.py` (`fires`/`trigger_exec`/interception labels, Mermaid), node `trigger` block in the API, timing badge + cycle banner in the UI, Qdrant payload `trigger_timing`/`trigger_events`/`parent_table`, LLM trigger facts (`PROMPT_VERSION` → `audit-v3`) | trigger group G; api_ui additions; E2E step 12 |
 
-- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [x] M16 · [x] M17 · [ ] M18 · [ ] M19
+- [x] M0 · [x] M1 · [x] M2 · [x] M3 · [x] M4 · [x] M5 · [x] M6 · [x] M7 · [x] M8 · [x] M9 · [x] M10 · [x] M11 · [x] M12 · [x] M13 · [x] M14 · [x] M15 · [x] M16 · [x] M17 · [x] M18 · [ ] M19
 
 **Notes / decisions log**: moved to [`claud_processing_notes.md`](claud_processing_notes.md).
 
@@ -1269,13 +1270,15 @@ Run `uvicorn spire.api.app:app --reload` with real services:
 
 `tests/fixtures/triggers/batch2/` and `expected/trg_b2_*.json` are hand-authored from these tables. In Hop 3+, `ᵇ` means hop 3 and `ᶜ` means hop 4.
 
+M18 corrections (✱), from rules that predate §5.3: a program that writes the event's column is reached at hop 1 (§5.1), and a hard non-trigger writer starts no trigger chain by default (§5.3 M18 outcome).
+
 | Event | Hop 1 | Hop 2 | Hop 3+ | Also asserted |
 |---|---|---|---|---|
-| **t01** `ALTER COLUMN TableA.Status INT NULL` (cross-event, value) | `trg_A_AfterUpdate`, `trg_A_AfterDelete` (soft) | `trg_Tracking_AfterInsert` (data, `trigger_data`), `trg_Audit_AfterInsert` (data) | `trg_Summary_AfterUpdate`ᵇ (data) | forbidden: `trg_Tracking_AfterDelete` |
+| **t01** `ALTER COLUMN TableA.Status INT NULL` (cross-event, value) | `trg_A_AfterUpdate`, `trg_A_AfterDelete` (soft); ✱ `usp_PostStatus` (soft; writes `Status`) | `trg_Tracking_AfterInsert` (data, `trigger_data`), `trg_Audit_AfterInsert` (data) | `trg_Summary_AfterUpdate`ᵇ (data) | forbidden: `trg_Tracking_AfterDelete` |
 | **t02** `sp_rename 'dbo.TableRoot.Code'` (trigger → proc → trigger) | `trg_Root` (hard, `rolls_back_writer`) | `usp_SyncStage` (soft, `invoked_by_trigger`, data) | `trg_Stage_AfterInsert`ᵇ, `trg_Leaf_AfterUpdate`ᶜ (`trigger_not_fired`) | forbidden: `usp_ManualSync` |
 | **t03** `ALTER TABLE Inbox DROP COLUMN Payload` (INSTEAD OF) | `trg_Inbox_InsteadOfInsert` (hard, `dml_intercepted`) | `trg_Inbox_AfterInsert` (soft, `intercepted_by_instead_of`), `trg_Outbox_BeforeInsert` (`trigger_not_fired`) | — | timing values on the nodes |
-| **t04** `sp_rename 'dbo.Ledger.Amount'` (AFTER + update guard + mixed ops) | `usp_PostAmount`, `usp_PostStatus` (hard) | `trg_A_AfterUpdate`, reached only from `usp_PostStatus` | `trg_Tracking_AfterInsert`ᵇ, `trg_Summary_AfterUpdate`ᶜ | forbidden path: `usp_PostAmount → trg_A_AfterUpdate` (guard `{status}`) |
-| **t05** `ALTER COLUMN Ping.Val BIGINT` (mutual cycle) | `trg_Ping_AfterUpdate` | `trg_Pong_AfterUpdate` | — | `cycle_detected: true`; both flagged `recursive_trigger_chain`; terminates |
+| **t04** `sp_rename 'dbo.Ledger.Amount'` (AFTER + update guard + mixed ops) | `usp_PostAmount`, `usp_PostStatus` (hard) | ✱ with `data_paths=true` only: `trg_A_AfterUpdate` (`trigger_not_fired`), reached only from `usp_PostStatus`; `trg_A_AfterDelete` (stale-data reader of `Status`, not fired) | ✱ (`data_paths`) `trg_Tracking_AfterInsert`ᵇ, `trg_Summary_AfterUpdate`ᶜ | default radius: hop 1 only; forbidden paths: `usp_PostAmount → trg_A_After*` (guard `{status}`) |
+| **t05** `ALTER COLUMN Ping.Val BIGINT` (mutual cycle) | `trg_Ping_AfterUpdate`; ✱ `trg_Pong_AfterUpdate` (writes `Ping.Val`) | ✱ — (Pong is also reached at hop 2 by `trigger_data`) | — | `cycle_detected: true`; both flagged `recursive_trigger_chain`; terminates |
 
 ---
 

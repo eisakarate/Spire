@@ -1,0 +1,42 @@
+{
+ "file": "03_inbox_drop_payload.sql",
+ "events": [
+  {
+   "type": "DROP_COLUMN",
+   "target": "column:dbo.inbox.payload",
+   "flags": [],
+   "blockers": {},
+   "hops": {
+    "1": ["trigger:dbo.trg_inbox_insteadofinsert"],
+    "2": ["trigger:dbo.trg_inbox_afterinsert", "trigger:dbo.trg_outbox_beforeinsert"]
+   },
+   "severity": {
+    "trigger:dbo.trg_inbox_insteadofinsert": "hard",
+    "trigger:dbo.trg_inbox_afterinsert": "soft",
+    "trigger:dbo.trg_outbox_beforeinsert": "soft"
+   },
+   "flags_required": {
+    "trigger:dbo.trg_inbox_insteadofinsert": ["dml_intercepted"],
+    "trigger:dbo.trg_inbox_afterinsert": ["intercepted_by_instead_of", "data_path"],
+    "trigger:dbo.trg_outbox_beforeinsert": ["trigger_not_fired"]
+   },
+   "flags_forbidden": {"trigger:dbo.trg_inbox_insteadofinsert": ["rolls_back_writer"]},
+   "needs_review": [],
+   "path_kind": {"trigger:dbo.trg_inbox_afterinsert": "data", "trigger:dbo.trg_outbox_beforeinsert": "data"},
+   "timing": {
+    "trigger:dbo.trg_inbox_insteadofinsert": "INSTEAD_OF",
+    "trigger:dbo.trg_inbox_afterinsert": "AFTER",
+    "trigger:dbo.trg_outbox_beforeinsert": "BEFORE"
+   },
+   "required_paths": [
+    {"nodes": ["column:dbo.inbox.payload", "trigger:dbo.trg_inbox_insteadofinsert", "table:dbo.inbox",
+               "trigger:dbo.trg_inbox_afterinsert"], "kind": "data"},
+    {"nodes": ["column:dbo.inbox.payload", "trigger:dbo.trg_inbox_insteadofinsert", "table:dbo.outbox",
+               "trigger:dbo.trg_outbox_beforeinsert"], "kind": "data"}
+   ],
+   "forbidden": [],
+   "forbidden_paths": [],
+   "cycles": []
+  }
+ ]
+}

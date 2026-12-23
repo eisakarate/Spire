@@ -30,7 +30,7 @@ vanilla JS UI.
 Windows with Git Bash or PowerShell; the virtualenv is `.venv`. Run tools through the venv's Python:
 
 ```sh
-.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~780 tests, no services)
+.venv/Scripts/python -m pytest -q -p no:cacheprovider          # default suite (~810 tests, no services)
 .venv/Scripts/python -m pytest -q tests/test_cascade_engine.py -k "b2_06"   # a subset
 .venv/Scripts/python -m pytest -m integration    # needs Qdrant on :6333
 .venv/Scripts/python -m pytest -m live           # needs Ollama + qwen3:8b + nomic-embed-text
@@ -79,6 +79,10 @@ The pipeline, in the order the API's Batch 1 job runs it:
      `IF UPDATE(…)` guard, tracked by `segments`) on the node and on `fires`. A trigger's EXEC also gets a
      forward `trigger_exec` (trigger → proc), the only caller → callee edge; it is for the trigger-chain rules
      (PLAN.md §5.3) and HITS ignores it. Trigger fixtures live in `tests/fixtures/triggers/`.
+   - Trigger chains (`cascade._Cascade.trigger_steps`, §5.3) fire on the write op and the `UPDATE` guard, and add
+     `trigger_data` / `trigger_not_fired` / `invoked_by_trigger` / `intercepted` data hops. A chain starts at a
+     trigger: a hard non-trigger writer's triggers need `data_paths`. A step graph gives `BlastRadius.cycles`;
+     trigger nodes carry a `trigger` block (`rolls_back` writers). Expectations: `expected/trg_b2_*.json`.
 3. **`vector/`**: `QdrantStore` (hybrid exact / lexical / semantic search; `vectors()` / `neighbors()` for the
    map), the Ollama embedder, and in-memory fakes. `projection` holds the numpy-only PCA (fixed sign
    convention), seeded k-means++ and `build_vector_map` (PLAN.md §11.2).
@@ -144,6 +148,6 @@ and `describe()` reports where each value came from.
 
 ## Project notes
 
-- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M17 done; M18–M19, trigger cascades and their UI, open).
+- [PLAN.md](PLAN.md) §7 has the milestone tracker (M0–M18 done; M19, trigger surfacing, open).
 - Decisions, measurements and gotchas per milestone go in
   [claud_processing_notes.md](claud_processing_notes.md), newest first. PLAN.md only gets the tick.

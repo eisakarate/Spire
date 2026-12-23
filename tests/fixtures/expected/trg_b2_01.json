@@ -1,0 +1,57 @@
+{
+ "file": "01_status_to_int.sql",
+ "events": [
+  {
+   "type": "TYPE_CHANGE",
+   "target": "column:dbo.tablea.status",
+   "flags": ["data_conversion_risk", "family_change"],
+   "blockers": {},
+   "hops": {
+    "1": ["trigger:dbo.trg_a_afterupdate", "trigger:dbo.trg_a_afterdelete", "proc:dbo.usp_poststatus"],
+    "2": ["trigger:dbo.trg_tracking_afterinsert", "trigger:dbo.trg_audit_afterinsert"],
+    "3": ["trigger:dbo.trg_summary_afterupdate"]
+   },
+   "severity": {
+    "trigger:dbo.trg_a_afterupdate": "soft",
+    "trigger:dbo.trg_a_afterdelete": "soft",
+    "proc:dbo.usp_poststatus": "soft",
+    "trigger:dbo.trg_tracking_afterinsert": "soft",
+    "trigger:dbo.trg_audit_afterinsert": "soft",
+    "trigger:dbo.trg_summary_afterupdate": "soft"
+   },
+   "flags_required": {
+    "trigger:dbo.trg_a_afterupdate": ["implicit_conversion"],
+    "trigger:dbo.trg_a_afterdelete": ["implicit_conversion"],
+    "trigger:dbo.trg_tracking_afterinsert": ["trigger_data", "data_path"],
+    "trigger:dbo.trg_audit_afterinsert": ["trigger_data", "data_path"],
+    "trigger:dbo.trg_summary_afterupdate": ["trigger_data", "data_path"]
+   },
+   "flags_forbidden": {
+    "trigger:dbo.trg_a_afterupdate": ["rolls_back_writer", "trigger_not_fired"],
+    "trigger:dbo.trg_tracking_afterinsert": ["trigger_not_fired"]
+   },
+   "needs_review": [],
+   "path_kind": {
+    "trigger:dbo.trg_tracking_afterinsert": "data",
+    "trigger:dbo.trg_audit_afterinsert": "data",
+    "trigger:dbo.trg_summary_afterupdate": "data"
+   },
+   "timing": {
+    "trigger:dbo.trg_a_afterupdate": "AFTER",
+    "trigger:dbo.trg_summary_afterupdate": "AFTER"
+   },
+   "required_paths": [
+    {"nodes": ["column:dbo.tablea.status", "trigger:dbo.trg_a_afterupdate", "column:dbo.trackingtable.status",
+               "trigger:dbo.trg_tracking_afterinsert"], "kind": "data"},
+    {"nodes": ["column:dbo.tablea.status", "trigger:dbo.trg_a_afterdelete", "column:dbo.audittable.note",
+               "trigger:dbo.trg_audit_afterinsert"], "kind": "data"},
+    {"nodes": ["column:dbo.tablea.status", "trigger:dbo.trg_a_afterupdate", "column:dbo.trackingtable.status",
+               "trigger:dbo.trg_tracking_afterinsert", "column:dbo.summarytable.status",
+               "trigger:dbo.trg_summary_afterupdate"], "kind": "data"}
+   ],
+   "forbidden": ["trigger:dbo.trg_tracking_afterdelete", "proc:dbo.usp_postamount"],
+   "forbidden_paths": [],
+   "cycles": []
+  }
+ ]
+}

@@ -1,0 +1,47 @@
+{
+ "file": "02_root_rename.sql",
+ "events": [
+  {
+   "type": "RENAME_COLUMN",
+   "target": "column:dbo.tableroot.code",
+   "flags": [],
+   "blockers": {},
+   "hops": {
+    "1": ["trigger:dbo.trg_root"],
+    "2": ["proc:dbo.usp_syncstage"],
+    "3": ["trigger:dbo.trg_stage_afterinsert"],
+    "4": ["trigger:dbo.trg_leaf_afterupdate"]
+   },
+   "severity": {
+    "trigger:dbo.trg_root": "hard",
+    "proc:dbo.usp_syncstage": "soft",
+    "trigger:dbo.trg_stage_afterinsert": "soft",
+    "trigger:dbo.trg_leaf_afterupdate": "soft"
+   },
+   "flags_required": {
+    "trigger:dbo.trg_root": ["rolls_back_writer"],
+    "proc:dbo.usp_syncstage": ["invoked_by_trigger", "data_path"],
+    "trigger:dbo.trg_stage_afterinsert": ["trigger_not_fired"],
+    "trigger:dbo.trg_leaf_afterupdate": ["trigger_not_fired"]
+   },
+   "flags_forbidden": {"trigger:dbo.trg_root": ["dml_intercepted"]},
+   "needs_review": [],
+   "path_kind": {
+    "proc:dbo.usp_syncstage": "data",
+    "trigger:dbo.trg_stage_afterinsert": "data",
+    "trigger:dbo.trg_leaf_afterupdate": "data"
+   },
+   "timing": {"trigger:dbo.trg_root": "AFTER"},
+   "rolls_back": {"trigger:dbo.trg_root": []},
+   "required_paths": [
+    {"nodes": ["column:dbo.tableroot.code", "trigger:dbo.trg_root", "proc:dbo.usp_syncstage"], "kind": "data"},
+    {"nodes": ["column:dbo.tableroot.code", "trigger:dbo.trg_root", "proc:dbo.usp_syncstage", "table:dbo.tablestage",
+               "trigger:dbo.trg_stage_afterinsert", "table:dbo.tableleaf", "trigger:dbo.trg_leaf_afterupdate"],
+     "kind": "data"}
+   ],
+   "forbidden": ["proc:dbo.usp_manualsync"],
+   "forbidden_paths": [],
+   "cycles": []
+  }
+ ]
+}
